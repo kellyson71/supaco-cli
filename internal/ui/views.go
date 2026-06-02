@@ -228,6 +228,7 @@ func RenderWeek(diaries []api.Diary, width int) string {
 		nome  string
 		prof  string
 		sala  string
+		diary api.Diary
 	}
 
 	var sections []string
@@ -244,6 +245,7 @@ func RenderWeek(diaries []api.Diary, width int) string {
 						nome:  d.Nome(),
 						prof:  d.ProfNames(),
 						sala:  d.SalaShort(),
+						diary: d,
 					})
 				}
 			}
@@ -279,11 +281,12 @@ func RenderWeek(diaries []api.Diary, width int) string {
 		for _, r := range rows {
 			timeC := lipgloss.NewStyle().Foreground(cyan).Bold(true).Width(15).Render(r.start + " – " + r.end)
 			nameC := BoldStyle.Render(r.nome)
+			absBadge := absenceBadgeInline(r.diary)
 			extra := ""
 			if r.sala != "" {
 				extra = MutedStyle.Render("  " + r.sala)
 			}
-			rowLines = append(rowLines, "    "+timeC+" "+nameC+extra)
+			rowLines = append(rowLines, "    "+timeC+" "+nameC+"  "+absBadge+extra)
 			if r.prof != "" {
 				rowLines = append(rowLines, "    "+strings.Repeat(" ", 16)+MutedStyle.Render(r.prof))
 			}
@@ -371,6 +374,23 @@ func RenderAbsences(diaries []api.Diary, width int) string {
 	}
 
 	return lipgloss.JoinVertical(lipgloss.Left, title, subtitle, lipgloss.JoinVertical(lipgloss.Left, cards...))
+}
+
+// absenceBadgeInline retorna um badge compacto de frequência para uso inline (sem barra)
+func absenceBadgeInline(d api.Diary) string {
+	maxF := d.MaxFaltas()
+	if maxF == 0 {
+		return ""
+	}
+	restante := d.PodeEFaltar()
+	switch {
+	case restante <= 0:
+		return BadgeRedStyle.Render(" REPROVADO ")
+	case restante <= int(float64(maxF)*0.3):
+		return BadgeYellowStyle.Render(fmt.Sprintf(" %dx rest. ", restante))
+	default:
+		return BadgeGreenStyle.Render(fmt.Sprintf(" +%dx ", restante))
+	}
 }
 
 // ── Grades ────────────────────────────────────────────────────────────────────
@@ -489,6 +509,15 @@ func RenderGrades(diaries []api.Diary, academic *api.AcademicData, width int) st
 		lines := []string{header, "", gradesLine}
 		if mediaLine != "" {
 			lines = append(lines, "", mediaLine)
+		}
+
+		// Mini-barra de frequência abaixo das notas
+		if d.MaxFaltas() > 0 {
+			usedPct := d.AbsenceUsagePct()
+			bar := AbsenceBar(usedPct, 16)
+			absenceBadge := absenceBadgeInline(d)
+			faltasStr := MutedStyle.Render(fmt.Sprintf("%d/%d faltas", d.NumeroFaltas(), d.MaxFaltas()))
+			lines = append(lines, "", bar+"  "+faltasStr+"  "+absenceBadge)
 		}
 
 		cards = append(cards, lipgloss.NewStyle().

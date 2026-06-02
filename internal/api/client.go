@@ -64,7 +64,9 @@ func (c *Client) refreshTokens() error {
 	var result struct {
 		Access string `json:"access"`
 	}
-	json.NewDecoder(resp.Body).Decode(&result)
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil || result.Access == "" {
+		return fmt.Errorf("sessao expirada, faca login novamente")
+	}
 	c.AccessToken = result.Access
 	if c.OnRefresh != nil {
 		c.OnRefresh(c.AccessToken, c.RefreshToken)

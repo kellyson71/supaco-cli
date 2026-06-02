@@ -41,8 +41,9 @@ func newLoginModel() loginModel {
 	pwd.Prompt = ""
 
 	return loginModel{
-		inputs:  []textinput.Model{mat, pwd},
-		focused: 0,
+		inputs:       []textinput.Model{mat, pwd},
+		focused:      0,
+		lembrarSenha: true,
 	}
 }
 

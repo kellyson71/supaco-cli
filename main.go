@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/kellyson71/supaco-cli/internal/api"
+	"github.com/kellyson71/supaco-cli/internal/cache"
 	"github.com/kellyson71/supaco-cli/internal/config"
 	"github.com/kellyson71/supaco-cli/internal/ui"
 )
@@ -60,6 +62,13 @@ func runQuick(cmd string) {
 		os.Exit(1)
 	}
 
+	// Tenta servir do cache primeiro
+	if c, ok := cache.Load(); ok {
+		renderQuick(cmd, c.Diaries, c.Academic, c.Messages, c.Completion, c.Semestre, cfg.Matricula)
+		return
+	}
+
+	// Cache miss — busca da API
 	client := api.NewClient()
 	client.AccessToken = cfg.AccessToken
 	client.RefreshToken = cfg.RefreshToken
@@ -69,7 +78,6 @@ func runQuick(cmd string) {
 		cfg.Save()
 	}
 
-	// tryRelogin tenta fazer login com credenciais salvas
 	tryRelogin := func() bool {
 		if cfg.Matricula == "" || cfg.Senha == "" {
 			return false
@@ -77,51 +85,118 @@ func runQuick(cmd string) {
 		fmt.Println(mutedStyle.Render("  Renovando sessao..."))
 		tokens, err := client.Login(cfg.Matricula, cfg.Senha)
 		if err != nil {
+			fmt.Println(errorStyle.Render("x Falha ao renovar sessao: "+err.Error()))
 			return false
 		}
 		cfg.AccessToken = tokens.Access
 		cfg.RefreshToken = tokens.Refresh
 		cfg.Save()
+		client.AccessToken = tokens.Access
+		client.RefreshToken = tokens.Refresh
 		return true
 	}
 
-	// Fetch data needed for the command
-	periods, err := client.GetPeriods()
-	if err != nil {
+	// Fase 1: paralela — academic, periods, completion, messages
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		academic *api.AcademicData
+		periods  []api.Period
+		completion *api.CompletionReqs
+		messages *api.MessagesResponse
+		fetchErr error
+	)
+
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		a, err := client.GetAcademicData()
+		mu.Lock()
+		academic = a
+		if err != nil && fetchErr == nil {
+			fetchErr = err
+		}
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		p, err := client.GetPeriods()
+		mu.Lock()
+		periods = p
+		if err != nil && fetchErr == nil {
+			fetchErr = err
+		}
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		cr, _ := client.GetCompletionReqs()
+		mu.Lock()
+		completion = cr
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		msgs, _ := client.GetUnreadMessages()
+		mu.Lock()
+		messages = msgs
+		mu.Unlock()
+	}()
+	wg.Wait()
+
+	if fetchErr != nil {
 		if !tryRelogin() {
 			fmt.Println(errorStyle.Render("x Sessao expirada. Execute 'supaco' para fazer login."))
 			os.Exit(1)
 		}
+		// Retry após relogin
+		academic, _ = client.GetAcademicData()
 		periods, _ = client.GetPeriods()
 	}
+
 	semestre := api.LatestSemester(periods)
 	latest := api.LatestPeriod(periods)
 
-	// Commands that don't need diary/boletim data
-	switch cmd {
-	case "msgs":
-		msgs, _ := client.GetUnreadMessages()
-		fmt.Println(ui.QuickMsgs(msgs, semestre))
-		return
-	case "perfil":
-		academic, _ := client.GetAcademicData()
-		completion, _ := client.GetCompletionReqs()
-		fmt.Println(ui.QuickPerfil(academic, completion, cfg.Matricula, semestre))
-		return
-	}
-
-	// Commands that need diary + boletim data
+	// Fase 2: diários + boletim em paralelo
 	var diaries []api.Diary
-	if semestre != "" {
+	if semestre != "" && latest != nil {
+		var wg2 sync.WaitGroup
+		var diariesResult []api.Diary
+		var boletimResult []api.BoletimEntry
+		wg2.Add(2)
+		go func() {
+			defer wg2.Done()
+			d, _ := client.GetDiaries(semestre)
+			mu.Lock()
+			diariesResult = d
+			mu.Unlock()
+		}()
+		go func() {
+			defer wg2.Done()
+			b, _ := client.GetBoletim(latest.AnoLetivo, latest.PeriodoLetivo)
+			mu.Lock()
+			boletimResult = b
+			mu.Unlock()
+		}()
+		wg2.Wait()
+		diaries = api.MergeBoletim(diariesResult, boletimResult)
+	} else if semestre != "" {
 		diaries, _ = client.GetDiaries(semestre)
-		if latest != nil {
-			b, err := client.GetBoletim(latest.AnoLetivo, latest.PeriodoLetivo)
-			if err == nil {
-				diaries = api.MergeBoletim(diaries, b)
-			}
-		}
 	}
 
+	// Salva cache para próxima execução
+	cache.Save(&cache.Cache{
+		Academic:   academic,
+		Diaries:    diaries,
+		Completion: completion,
+		Messages:   messages,
+		Semestre:   semestre,
+	})
+
+	renderQuick(cmd, diaries, academic, messages, completion, semestre, cfg.Matricula)
+}
+
+func renderQuick(cmd string, diaries []api.Diary, academic *api.AcademicData, messages *api.MessagesResponse, completion *api.CompletionReqs, semestre, matricula string) {
 	switch cmd {
 	case "hoje":
 		fmt.Println(ui.QuickToday(diaries, semestre))
@@ -130,12 +205,13 @@ func runQuick(cmd string) {
 	case "faltas":
 		fmt.Println(ui.QuickFaltas(diaries, semestre))
 	case "notas":
-		academic, _ := client.GetAcademicData()
 		fmt.Println(ui.QuickNotas(diaries, academic, semestre))
 	case "status":
-		academic, _ := client.GetAcademicData()
-		msgs, _ := client.GetUnreadMessages()
-		fmt.Println(ui.QuickStatus(diaries, academic, msgs, semestre, cfg.Matricula))
+		fmt.Println(ui.QuickStatus(diaries, academic, messages, semestre, matricula))
+	case "perfil":
+		fmt.Println(ui.QuickPerfil(academic, completion, matricula, semestre))
+	case "msgs":
+		fmt.Println(ui.QuickMsgs(messages, semestre))
 	}
 }
 
