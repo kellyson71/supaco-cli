@@ -25,7 +25,7 @@ const (
 	googleAuthURL  = "https://accounts.google.com/o/oauth2/v2/auth"
 	googleTokenURL = "https://oauth2.googleapis.com/token"
 	classroomURL   = "https://classroom.googleapis.com/v1/"
-	googleScopes   = "https://www.googleapis.com/auth/classroom.courses.readonly https://www.googleapis.com/auth/classroom.coursework.me.readonly https://www.googleapis.com/auth/classroom.rosters.readonly https://www.googleapis.com/auth/drive.readonly"
+	googleScopes   = "https://www.googleapis.com/auth/classroom.courses.readonly https://www.googleapis.com/auth/classroom.coursework.me.readonly https://www.googleapis.com/auth/classroom.student-submissions.me.readonly https://www.googleapis.com/auth/classroom.rosters.readonly https://www.googleapis.com/auth/drive.readonly"
 )
 
 var ErrClassroomAuth = errors.New("reconecte o Google Classroom: supaco google login")
@@ -43,6 +43,25 @@ type GoogleToken struct {
 
 func (t GoogleToken) Valid() bool {
 	return t.Access != "" && time.Now().Add(60*time.Second).Before(t.Expiry)
+}
+
+// HasDriveScope verifica se o token possui permissão de leitura no Google Drive
+func HasDriveScope(token string) bool {
+	if token == "" {
+		return false
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	req, err := http.NewRequest("GET", "https://www.googleapis.com/drive/v3/files?pageSize=1", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode == 200
 }
 
 func randomString(n int) string {

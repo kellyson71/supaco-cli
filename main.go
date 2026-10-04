@@ -3,11 +3,9 @@ package main
 import (
 	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -257,42 +255,37 @@ func promptQuickResolver(snap *data.Snapshot, svc *data.Service) {
 		}
 	}
 
-	googleToken = checkAndDownloadAttachments(task, cfg, svc)
+	googleToken = ensureDriveAuth(task, cfg, svc)
 	if err := ai.RunInteractive(tool, task, googleToken); err != nil {
 		fmt.Println(errStyle.Render("✗ ") + err.Error())
 	}
 }
 
-func checkAndDownloadAttachments(task api.Task, cfg *config.Config, svc *data.Service) string {
-	if len(task.Materials) == 0 {
-		return ""
-	}
-	googleToken := ""
+func ensureDriveAuth(task api.Task, cfg *config.Config, svc *data.Service) string {
+	tok := ""
 	if svc != nil {
-		googleToken = svc.GoogleToken()
+		tok = svc.GoogleToken()
 	}
 
-	repoDir, nextFolder := ai.FindCourseRepo(task.Course, task.Title)
-	targetDir := filepath.Join(repoDir, nextFolder)
-	_ = os.MkdirAll(targetDir, 0755)
-
-	fmt.Println("\n📥 Baixando anexos da atividade...")
-	downloads := ai.DownloadTaskMaterials(task, targetDir, googleToken)
-	needsDriveAuth := false
-	for _, d := range downloads {
-		if d.Success {
-			fmt.Printf("   ✓ Salvo: %s\n     (%s)\n", d.FileName, d.Path)
-		} else {
-			fmt.Printf("   ⚠ %s: %v\n", d.Title, d.Error)
-			if errors.Is(d.Error, ai.ErrScopeDriveRequired) || strings.Contains(d.Error.Error(), "drive.readonly") {
-				needsDriveAuth = true
-			}
+	hasDrive := false
+	for _, m := range task.Materials {
+		if ai.ExtractDriveID(m.URL) != "" {
+			hasDrive = true
+			break
 		}
 	}
+	if !hasDrive {
+		return tok
+	}
 
-	if needsDriveAuth && isTTY() {
+	if api.HasDriveScope(tok) {
+		return tok
+	}
+
+	if isTTY() {
 		fmt.Println()
-		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("#F59E0B")).Bold(true).Render("  ⚠ O Google Drive requer autorização para baixar esses arquivos."))
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("#F59E0B")).Bold(true).Render("  🔒 Esta atividade possui anexos no Google Drive."))
+		fmt.Println(mutedStyle.Render("  Para baixá-los para a pasta da atividade, o Google exige autorização de leitura."))
 		fmt.Print(cmdStyle.Render("  ▶ Deseja abrir o navegador e autorizar agora?") + mutedStyle.Render(" [S/n ou Enter]: "))
 		reader := bufio.NewReader(os.Stdin)
 		line, _ := reader.ReadString('\n')
@@ -300,20 +293,11 @@ func checkAndDownloadAttachments(task api.Task, cfg *config.Config, svc *data.Se
 		if line == "" || line == "s" || line == "sim" || line == "y" {
 			if err := runGoogleLogin(cfg); err == nil {
 				svc = data.New(cfg)
-				googleToken = svc.GoogleToken()
-				fmt.Println("\n📥 Baixando novamente os anexos da atividade...")
-				retryDownloads := ai.DownloadTaskMaterials(task, targetDir, googleToken)
-				for _, d := range retryDownloads {
-					if d.Success {
-						fmt.Printf("   ✓ Salvo: %s\n     (%s)\n", d.FileName, d.Path)
-					} else {
-						fmt.Printf("   ⚠ Falha ao baixar %s: %v\n", d.Title, d.Error)
-					}
-				}
+				tok = svc.GoogleToken()
 			}
 		}
 	}
-	return googleToken
+	return tok
 }
 
 func selectAIToolInteractive() ai.Tool {
@@ -396,7 +380,7 @@ func runResolver(args []string) {
 		}
 	}
 
-	googleToken := checkAndDownloadAttachments(task, cfg, svc)
+	googleToken := ensureDriveAuth(task, cfg, svc)
 	if err := ai.RunInteractive(tool, task, googleToken); err != nil {
 		fmt.Println(errStyle.Render("✗ ") + err.Error())
 	}
