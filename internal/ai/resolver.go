@@ -248,7 +248,6 @@ func BuildPrompt(t api.Task, repoDir, nextFolder string, downloadResults ...[]Do
 
 	if len(downloads) > 0 {
 		sb.WriteString("══ ANEXOS E MATERIAIS BAIXADOS LOCALMENTE ══\n")
-		sb.WriteString("Os anexos da atividade foram baixados na pasta `anexos/` da atividade para seu acesso direto:\n")
 		for _, d := range downloads {
 			if d.Success {
 				sb.WriteString(fmt.Sprintf("  ✓ [BAIXADO] %s -> caminho local: `%s`\n", d.Title, d.Path))
@@ -257,6 +256,22 @@ func BuildPrompt(t api.Task, repoDir, nextFolder string, downloadResults ...[]Do
 			}
 		}
 		sb.WriteString("\n")
+
+		hasText := false
+		for _, d := range downloads {
+			if d.Success && d.ExtractedText != "" {
+				if !hasText {
+					sb.WriteString("══ CONTEÚDO EXTRAÍDO DOS ANEXOS (ENUNCIADO E INSTRUÇÕES) ══\n")
+					hasText = true
+				}
+				sb.WriteString(fmt.Sprintf("\n--- Início do anexo: %s ---\n", d.FileName))
+				sb.WriteString(d.ExtractedText)
+				sb.WriteString(fmt.Sprintf("\n--- Fim do anexo: %s ---\n", d.FileName))
+			}
+		}
+		if hasText {
+			sb.WriteString("\n")
+		}
 	} else if len(t.Materials) > 0 {
 		sb.WriteString("══ MATERIAIS E ANEXOS FORNECIDOS ══\n")
 		for _, m := range t.Materials {
@@ -274,14 +289,21 @@ func BuildPrompt(t api.Task, repoDir, nextFolder string, downloadResults ...[]Do
 	sb.WriteString("   - Crie a pasta correspondente e implemente a solução nela.\n")
 	sb.WriteString("   - Garanta que os arquivos estejam estruturados, limpos e prontos para commit/push no Git.\n\n")
 
+	sb.WriteString("══ INTERAÇÃO OBRIGATÓRIA: FAÇA PERGUNTAS INTERATIVAS COM OPÇÕES ══\n")
+	sb.WriteString("Antes de sair implementando ou tomando decisões sobre linguagem, arquitetura, formato de entrega ou requisitos não esclarecidos:\n")
+	sb.WriteString("Você DEVE fazer perguntas interativas ao estudante apresentando alternativas claras e numeradas/selecionáveis para ele escolher e você prosseguir:\n")
+	sb.WriteString("• No Antigravity CLI (agy / Gemini): Utilize a ferramenta `ask_question` para apresentar a pergunta e a lista de opções interativas diretamente na interface (estilo entrevista interativa /grill-me).\n")
+	sb.WriteString("• No Claude Code (claude): Formule a pergunta com opções numeradas ([1] Opção A, [2] Opção B...) para o usuário responder de forma rápida e direta.\n")
+	sb.WriteString("• No Codex CLI (codex): Apresente as alternativas com opções claras antes de avançar.\n\n")
+
 	sb.WriteString("══ DIRETRIZES DE ESTILO E QUALIDADE (MUITO IMPORTANTE) ══\n")
 	sb.WriteString("• Código e documentação limpos e profissionais, compatíveis com um aluno de graduação em TADS.\n")
 	sb.WriteString("• SEM comentários óbvios, redundantes ou condescendentes no código.\n")
 	sb.WriteString("• SEM travessões estilizados ou prolixidade desnecessária.\n")
 	sb.WriteString("• ZERO menções a inteligência artificial (NÃO diga 'gerado por IA', 'como assistente de IA', etc.).\n")
-	sb.WriteString("• Se a atividade não especificar algo importante (como linguagem ou framework a utilizar, banco de dados ou detalhes de escopo), **FAÇA PERGUNTAS diretamente ao usuário** antes de tomar decisões precipitadas.\n\n")
+	sb.WriteString("• Se a atividade não especificar algo importante (como linguagem ou framework a utilizar, banco de dados ou detalhes de escopo), **FAÇA PERGUNTAS diretamente ao usuário** com opções antes de tomar decisões precipitadas.\n\n")
 
-	sb.WriteString("Por favor, analise as instruções da atividade, confirme o entendimento com o usuário e inicie a resolução!")
+	sb.WriteString("Por favor, analise as instruções da atividade e os anexos transcritos acima, esclareça quaisquer dúvidas pendentes com o estudante apresentando opções e inicie a resolução!")
 	return sb.String()
 }
 
@@ -356,3 +378,63 @@ func RunInteractive(tool Tool, t api.Task, googleToken ...string) error {
 	fmt.Printf("🚀 Abrindo %s com permissão total...\n\n", tool)
 	return cmd.Run()
 }
+
+// GetSubmissionURL detecta a URL de entrega da atividade no GitHub
+func GetSubmissionURL(courseName, taskTitle, customLink string) (string, string, string, []string) {
+	repoDir, taskFolder := FindCourseRepo(courseName, taskTitle)
+	var warnings []string
+
+	if customLink != "" && (strings.HasPrefix(customLink, "http://") || strings.HasPrefix(customLink, "https://")) {
+		return customLink, repoDir, taskFolder, warnings
+	}
+
+	// Tenta obter remote do repositório
+	out, err := exec.Command("git", "-C", repoDir, "remote", "get-url", "origin").Output()
+	rawRemote := strings.TrimSpace(string(out))
+
+	var baseURL string
+	if err == nil && rawRemote != "" {
+		// Converte git@github.com:user/repo.git ou https://user@github.com/user/repo.git
+		r := rawRemote
+		r = strings.TrimSuffix(r, ".git")
+		if strings.HasPrefix(r, "git@github.com:") {
+			baseURL = "https://github.com/" + strings.TrimPrefix(r, "git@github.com:")
+		} else if strings.HasPrefix(r, "https://") {
+			if idx := strings.Index(r, "@github.com/"); idx != -1 {
+				baseURL = "https://github.com/" + r[idx+len("@github.com/"):]
+			} else {
+				baseURL = r
+			}
+		} else {
+			baseURL = r
+		}
+	} else {
+		// Repositório local sem remote ou não inicializado: infere o padrão do usuário (kellyson71)
+		repoBase := filepath.Base(repoDir)
+		baseURL = fmt.Sprintf("https://github.com/kellyson71/%s", repoBase)
+		warnings = append(warnings, "Repositório local ainda não possui 'git remote origin' configurado.")
+	}
+
+	// Detecta branch atual
+	branchOut, branchErr := exec.Command("git", "-C", repoDir, "rev-parse", "--abbrev-ref", "HEAD").Output()
+	branch := strings.TrimSpace(string(branchOut))
+	if branchErr != nil || branch == "" || branch == "HEAD" {
+		branch = "main"
+	}
+
+	submissionURL := fmt.Sprintf("%s/tree/%s/%s", baseURL, branch, taskFolder)
+
+	// Verifica se há alterações não commitadas ou branch desatualizada
+	statusOut, _ := exec.Command("git", "-C", repoDir, "status", "--porcelain").Output()
+	if len(strings.TrimSpace(string(statusOut))) > 0 {
+		warnings = append(warnings, "Existem arquivos modificados ou não commitados no repositório.")
+	}
+
+	aheadOut, _ := exec.Command("git", "-C", repoDir, "status", "-sb").Output()
+	if strings.Contains(string(aheadOut), "[ahead") {
+		warnings = append(warnings, "Existem commits locais pendentes de push para o GitHub ('git push').")
+	}
+
+	return submissionURL, repoDir, taskFolder, warnings
+}
+

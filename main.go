@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/atotto/clipboard"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/term"
@@ -67,6 +69,10 @@ func main() {
 	switch cmd {
 	case "resolver", "fazer", "ativ":
 		runResolver(args[1:])
+	case "entregar", "submeter", "turnin":
+		runEntregar(args[1:])
+	case "notificar", "notify", "alerta":
+		runNotify()
 	case "google":
 		runGoogle(args[1:])
 	case "horario", "horário", "ajustes":
@@ -386,6 +392,119 @@ func runResolver(args []string) {
 	}
 }
 
+func runEntregar(args []string) {
+	cfg, _ := config.Load()
+	if cfg.AccessToken == "" && cfg.RefreshToken == "" && cfg.Senha == "" {
+		fmt.Println(errStyle.Render("✗ Não autenticado.") + " Execute 'supaco' para fazer login.")
+		os.Exit(1)
+	}
+	svc := data.New(cfg)
+	if svc.NeedsRefreshOf(data.ResTasks | data.ResDiaries) {
+		svc.RefreshOf(false, data.ResTasks|data.ResDiaries)
+	}
+	snap := svc.FromCache()
+	if len(snap.Tasks) == 0 {
+		fmt.Println("Nenhuma atividade pendente do Classroom. 🎉")
+		return
+	}
+
+	var taskIdx = -1
+	var customLink string
+
+	for _, a := range args {
+		a = strings.TrimSpace(a)
+		if strings.HasPrefix(a, "http://") || strings.HasPrefix(a, "https://") {
+			customLink = a
+		} else if n, err := strconv.Atoi(a); err == nil && n >= 1 && n <= len(snap.Tasks) {
+			taskIdx = n - 1
+		}
+	}
+
+	if taskIdx == -1 {
+		if len(snap.Tasks) == 1 {
+			taskIdx = 0
+		} else {
+			fmt.Println()
+			fmt.Println(lipgloss.NewStyle().Bold(true).Render("  Selecione a atividade para entregar:"))
+			for i, t := range snap.Tasks {
+				prof := t.Professor
+				if prof == "" {
+					prof = ui.FindCourseProfessor(t.Course, snap.Diaries)
+				}
+				fmt.Printf("    %s  %s %s\n", cmdStyle.Render(fmt.Sprintf("%d", i+1)), t.Title, mutedStyle.Render("("+t.Course+" · "+prof+")"))
+			}
+			fmt.Print(mutedStyle.Render(fmt.Sprintf("  Número [1-%d]: ", len(snap.Tasks))))
+			reader := bufio.NewReader(os.Stdin)
+			line, _ := reader.ReadString('\n')
+			line = strings.TrimSpace(line)
+			n, err := strconv.Atoi(line)
+			if err != nil || n < 1 || n > len(snap.Tasks) {
+				fmt.Println(errStyle.Render("✗ Opção inválida."))
+				return
+			}
+			taskIdx = n - 1
+		}
+	}
+
+	task := snap.Tasks[taskIdx]
+	if task.Professor == "" {
+		task.Professor = ui.FindCourseProfessor(task.Course, snap.Diaries)
+	}
+
+	subURL, repoDir, taskFolder, warnings := ai.GetSubmissionURL(task.Course, task.Title, customLink)
+
+	fmt.Println()
+	fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("#A78BFA")).Bold(true).Render("📦 ENTREGA DE ATIVIDADE"))
+	fmt.Printf("  • Atividade:  %s\n", lipgloss.NewStyle().Bold(true).Render(task.Title))
+	fmt.Printf("  • Disciplina: %s\n", task.Course)
+	if task.Professor != "" {
+		fmt.Printf("  • Professor:  %s\n", task.Professor)
+	}
+	fmt.Printf("  • Pasta Git:  %s\n", filepath.Join(repoDir, taskFolder))
+	fmt.Println()
+
+	if err := clipboard.WriteAll(subURL); err == nil {
+		fmt.Println(okStyle.Render("✓ Link copiado para a área de transferência!"))
+		fmt.Println("  " + cmdStyle.Render(subURL))
+	} else {
+		fmt.Println("  Link de entrega: " + cmdStyle.Render(subURL))
+	}
+
+	for _, w := range warnings {
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("#F59E0B")).Render("  ⚠ " + w))
+	}
+
+	if task.Link != "" {
+		fmt.Println()
+		fmt.Println(mutedStyle.Render("🌐 Abrindo atividade no Google Classroom..."))
+		fmt.Println(mutedStyle.Render("💡 No Classroom: clique em '+ Adicionar ou criar' → 'Link', cole (Ctrl+V) e clique em 'Entregar'!"))
+		openBrowser(task.Link)
+	} else {
+		fmt.Println()
+		fmt.Println(mutedStyle.Render("ℹ Esta atividade não possui link direto do Classroom (ou é avaliação interna do SUAP)."))
+	}
+}
+
+func runNotify() {
+	cfg, _ := config.Load()
+	if cfg.AccessToken == "" && cfg.RefreshToken == "" && cfg.Senha == "" {
+		fmt.Println(errStyle.Render("✗ Não autenticado.") + " Execute 'supaco' para fazer login.")
+		os.Exit(1)
+	}
+	svc := data.New(cfg)
+	if svc.NeedsRefreshOf(data.ResTasks | data.ResDiaries | data.ResEvaluations) {
+		svc.RefreshOf(false, data.ResTasks|data.ResDiaries|data.ResEvaluations)
+	}
+	snap := svc.FromCache()
+	count := ui.NotifyStatus(snap)
+	if count > 0 {
+		fmt.Println(okStyle.Render("✓ ") + fmt.Sprintf("%d notificação(ões) enviada(s) para o desktop.", count))
+	} else {
+		fmt.Println("Nenhum alerta crítico no momento (sem atividades atrasadas ou risco iminente de faltas). 🎉")
+	}
+}
+
+
 func ago(s *data.Snapshot) string {
 	if s.UpdatedAt.IsZero() {
 		return ""
@@ -494,6 +613,8 @@ func printHelp() {
 		{"notas", "Notas, médias e quanto precisa para passar"},
 		{"atividades", "Tarefas do Google Classroom + avaliações do SUAP"},
 		{"resolver", "Resolve atividade do Classroom com IA (agy, claude, codex)"},
+		{"entregar", "Copia link GitHub da atividade e abre no Classroom"},
+		{"notificar", "Envia alertas de prazos e limites de faltas no desktop"},
 		{"status", "Resumo geral"},
 		{"perfil", "Perfil acadêmico e progresso do curso"},
 		{"msgs", "Mensagens não lidas"},

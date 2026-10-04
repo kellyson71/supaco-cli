@@ -1,10 +1,13 @@
 package ai
 
 import (
+	"archive/zip"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -33,11 +36,12 @@ var (
 )
 
 type DownloadResult struct {
-	Title    string
-	FileName string
-	Path     string
-	Success  bool
-	Error    error
+	Title         string
+	FileName      string
+	Path          string
+	Success       bool
+	ExtractedText string
+	Error         error
 }
 
 func sanitizeFileName(name string) string {
@@ -152,6 +156,79 @@ func downloadDriveFile(client *http.Client, fileID, token, destPath string) erro
 	return ErrScopeDriveRequired
 }
 
+// ExtractDocxText extrai o texto de arquivos .docx lendo o document.xml interno
+func ExtractDocxText(path string) (string, error) {
+	r, err := zip.OpenReader(path)
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+
+	for _, f := range r.File {
+		if f.Name == "word/document.xml" {
+			rc, err := f.Open()
+			if err != nil {
+				return "", err
+			}
+			defer rc.Close()
+
+			var sb strings.Builder
+			decoder := xml.NewDecoder(rc)
+			inText := false
+			for {
+				token, err := decoder.Token()
+				if err != nil {
+					break
+				}
+				switch se := token.(type) {
+				case xml.StartElement:
+					if se.Name.Local == "t" {
+						inText = true
+					}
+				case xml.EndElement:
+					if se.Name.Local == "t" {
+						inText = false
+					} else if se.Name.Local == "p" {
+						sb.WriteString("\n")
+					}
+				case xml.CharData:
+					if inText {
+						sb.Write(se)
+					}
+				}
+			}
+			return strings.TrimSpace(sb.String()), nil
+		}
+	}
+	return "", fmt.Errorf("document.xml não encontrado no arquivo docx")
+}
+
+// ExtractFileText tenta extrair texto legível de um arquivo (.docx, .pdf, .txt, .sql, etc.)
+func ExtractFileText(path string) string {
+	ext := strings.ToLower(filepath.Ext(path))
+	switch ext {
+	case ".docx":
+		if t, err := ExtractDocxText(path); err == nil && len(t) > 0 {
+			return t
+		}
+	case ".pdf":
+		if p, err := exec.LookPath("pdftotext"); err == nil {
+			cmd := exec.Command(p, path, "-")
+			if out, err := cmd.Output(); err == nil && len(out) > 0 {
+				return strings.TrimSpace(string(out))
+			}
+		}
+	case ".txt", ".sql", ".md", ".json", ".csv", ".py", ".js", ".ts", ".html", ".xml", ".c", ".cpp", ".java":
+		if b, err := os.ReadFile(path); err == nil && len(b) > 0 {
+			if len(b) > 40000 {
+				b = b[:40000]
+			}
+			return strings.TrimSpace(string(b))
+		}
+	}
+	return ""
+}
+
 func DownloadTaskMaterials(t api.Task, targetDir, googleToken string) []DownloadResult {
 	if len(t.Materials) == 0 {
 		return nil
@@ -173,10 +250,11 @@ func DownloadTaskMaterials(t api.Task, targetDir, googleToken string) []Download
 		// Se já foi baixado com sucesso no disco, reaproveita sem refazer requisição de rede
 		if fi, err := os.Stat(destPath); err == nil && fi.Size() > 0 {
 			results = append(results, DownloadResult{
-				Title:    m.Title,
-				FileName: filename,
-				Path:     destPath,
-				Success:  true,
+				Title:         m.Title,
+				FileName:      filename,
+				Path:          destPath,
+				Success:       true,
+				ExtractedText: ExtractFileText(destPath),
 			})
 			continue
 		}
@@ -198,10 +276,11 @@ func DownloadTaskMaterials(t api.Task, targetDir, googleToken string) []Download
 
 		if err == nil {
 			results = append(results, DownloadResult{
-				Title:    m.Title,
-				FileName: filename,
-				Path:     destPath,
-				Success:  true,
+				Title:         m.Title,
+				FileName:      filename,
+				Path:          destPath,
+				Success:       true,
+				ExtractedText: ExtractFileText(destPath),
 			})
 		} else {
 			results = append(results, DownloadResult{
