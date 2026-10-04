@@ -3,7 +3,6 @@ package ui
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -356,6 +355,9 @@ func RenderWatchHelp() string {
 	}{
 		{"vigiar", "Painel interativo moderno com acompanhamento em tempo real"},
 		{"vigiar --daemon", "Execução silenciosa em background (ideal para systemd)"},
+		{"vigiar abrir [n]", "Abre resultado (PDF no navegador / GitHub / Nemo)"},
+		{"vigiar terminal [n]", "Abre o terminal (Kitty) na pasta da atividade"},
+		{"vigiar nemo [n]", "Abre a pasta da atividade diretamente no Nemo"},
 		{"vigiar agora [n]", "Resolve atividade #n (ou todas novas) imediatamente"},
 		{"vigiar live [n]", "Acompanha o log da tarefa em tempo real"},
 		{"vigiar status", "Tabela resumida do histórico de resoluções"},
@@ -645,6 +647,28 @@ func (m *WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setStatus("Auto-resolve agora: "+stateStr, tone)
 
 		case "t":
+			// Abrir no terminal (Kitty)
+			if rec := m.selectedRecord(); rec != nil {
+				targetDir := filepath.Join(rec.RepoDir, rec.Folder)
+				if err := ai.OpenTerminal(targetDir); err != nil {
+					m.setStatus("✗ "+err.Error(), ToneBad)
+				} else {
+					m.setStatus("✓ Terminal aberto: "+filepath.Base(rec.Folder), ToneOK)
+				}
+			}
+
+		case "n":
+			// Abrir pasta no Nemo
+			if rec := m.selectedRecord(); rec != nil {
+				targetDir := filepath.Join(rec.RepoDir, rec.Folder)
+				if err := ai.OpenNemo(targetDir); err != nil {
+					m.setStatus("✗ "+err.Error(), ToneBad)
+				} else {
+					m.setStatus("✓ Aberto no Nemo: "+filepath.Base(rec.Folder), ToneOK)
+				}
+			}
+
+		case "i":
 			// Trocar IA preferida
 			cur := m.cfg.WatchTool()
 			switch cur {
@@ -658,7 +682,7 @@ func (m *WatchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			_ = m.cfg.Save()
 			m.setStatus("IA padrão alterada para: "+ToolLabel(m.cfg.VigiarTool), ToneInfo)
 
-		case "n":
+		case "N":
 			// Alternar notificações desktop
 			m.cfg.VigiarNotify = !m.cfg.VigiarNotify
 			_ = m.cfg.Save()
@@ -911,20 +935,22 @@ func (m *WatchModel) View() string {
 	}
 
 	hints := strings.Join([]string{
-		chip("c", ToneInfo) + sDim.Render(" checar"),
-		chip("o", ToneInfo) + sDim.Render(" abrir"),
+		chip("o", ToneInfo) + sDim.Render(" abrir resultado"),
+		chip("t", ToneInfo) + sDim.Render(" terminal"),
+		chip("n", ToneInfo) + sDim.Render(" nemo"),
+		chip("e", ToneInfo) + sDim.Render(" entregar"),
 		chip("r", ToneInfo) + sDim.Render(" refazer"),
 		chip("s", ToneInfo) + sDim.Render(" parar"),
-		chip("e", ToneInfo) + sDim.Render(" entregar"),
-		chip("a", ToneInfo) + sDim.Render(" auto-resolve"),
-		chip("t", ToneInfo) + sDim.Render(" IA"),
+		chip("c", ToneInfo) + sDim.Render(" checar"),
+		chip("i", ToneInfo) + sDim.Render(" IA"),
+		chip("a", ToneInfo) + sDim.Render(" auto"),
 		chip("tab", ToneInfo) + sDim.Render(" filtro"),
 		chip("?", ToneInfo) + sDim.Render(" ajuda"),
 		chip("q", ToneInfo) + sDim.Render(" sair"),
 	}, " · ")
 
 	if m.showHelp {
-		hints = sCyan.Render("Atalhos:") + sDim.Render(" c: Checar Classroom | o: Abrir PDF/Código/Pasta | r: Rerun | s: Parar | e: Copiar Git p/ Entrega | a: Ligar/Desligar Auto-resolve | t: Trocar IA | n: Notificações | space: Ir ao fim do log | q: Sair")
+		hints = sCyan.Render("Atalhos:") + sDim.Render(" o: Abrir (PDF no Navegador / GitHub / Nemo) | t: Abrir no Terminal (Kitty) | n: Abrir no Nemo | e: Copiar Git p/ Entrega | r: Refazer | s: Parar | c: Checar Classroom | i: Trocar IA | a: Auto-resolve | q: Sair")
 	}
 
 	footer := lipgloss.NewStyle().Width(w).Render(statusArea + "  " + hints)
@@ -960,61 +986,18 @@ func RunWatchTUI(cfg *config.Config) error {
 	return err
 }
 
-// openResult abre o resultado (PDF, GitHub ou diretório local)
+// openResult abre o resultado de acordo com o tipo:
+// - PDF -> abre no navegador
+// - Repositório -> abre no navegador (GitHub)
+// - Arquivos gerais -> abre no Nemo
 func openResult(rec *ai.AutoTaskRecord) string {
 	if rec == nil {
 		return "Nenhuma atividade selecionada."
 	}
-	targetDir := filepath.Join(rec.RepoDir, rec.Folder)
-	if _, err := os.Stat(targetDir); err != nil {
-		return fmt.Sprintf("Pasta não encontrada: %s", targetDir)
+	msg, _, err := ai.OpenSmartResult(rec.RepoDir, rec.Folder, rec.Title)
+	if err != nil {
+		return "Erro ao abrir: " + err.Error()
 	}
-
-	files, _ := os.ReadDir(targetDir)
-	for _, f := range files {
-		if !f.IsDir() && strings.ToLower(filepath.Ext(f.Name())) == ".pdf" {
-			openURL(filepath.Join(targetDir, f.Name()))
-			return fmt.Sprintf("Abrindo PDF: %s", f.Name())
-		}
-	}
-
-	codeExts := map[string]bool{".py": true, ".js": true, ".ts": true, ".c": true, ".cpp": true, ".java": true, ".sql": true, ".html": true, ".css": true, ".rs": true, ".go": true}
-	hasCode := false
-	for _, f := range files {
-		if !f.IsDir() && codeExts[strings.ToLower(filepath.Ext(f.Name()))] {
-			hasCode = true
-			break
-		}
-	}
-	if hasCode {
-		remote, err := exec.Command("git", "-C", rec.RepoDir, "remote", "get-url", "origin").Output()
-		if err == nil && strings.TrimSpace(string(remote)) != "" {
-			baseURL := gitRemoteToURL(strings.TrimSpace(string(remote)))
-			branchOut, _ := exec.Command("git", "-C", rec.RepoDir, "rev-parse", "--abbrev-ref", "HEAD").Output()
-			branch := strings.TrimSpace(string(branchOut))
-			if branch == "" || branch == "HEAD" {
-				branch = "main"
-			}
-			url := fmt.Sprintf("%s/tree/%s/%s", baseURL, branch, rec.Folder)
-			openURL(url)
-			return fmt.Sprintf("Abrindo no GitHub: %s", rec.Folder)
-		}
-	}
-
-	openURL(targetDir)
-	return fmt.Sprintf("Abrindo pasta: %s", targetDir)
+	return msg
 }
 
-func gitRemoteToURL(remote string) string {
-	r := strings.TrimSuffix(remote, ".git")
-	if strings.HasPrefix(r, "git@github.com:") {
-		return "https://github.com/" + strings.TrimPrefix(r, "git@github.com:")
-	}
-	if strings.HasPrefix(r, "https://") {
-		if idx := strings.Index(r, "@github.com/"); idx != -1 {
-			return "https://github.com/" + r[idx+len("@github.com/"):]
-		}
-		return r
-	}
-	return r
-}

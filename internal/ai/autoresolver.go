@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -269,85 +268,8 @@ func toolDisplayName(t Tool) string {
 //   - Demais → abre a pasta no gerenciador de arquivos
 
 func openResultAfterResolution(repoDir, folder, title string) {
-	targetDir := filepath.Join(repoDir, folder)
 	// Pequena pausa para os arquivos aparecerem
 	time.Sleep(2 * time.Second)
-
-	files, err := os.ReadDir(targetDir)
-	if err != nil {
-		return
-	}
-
-	// 1. Busca um PDF
-	for _, f := range files {
-		if f.IsDir() {
-			continue
-		}
-		ext := strings.ToLower(filepath.Ext(f.Name()))
-		if ext == ".pdf" {
-			openURL(targetDir + "/" + f.Name())
-			notify.Send("SUPACO · Resultado pronto 📄", fmt.Sprintf("%s\nPDF aberto: %s", title, f.Name()), "normal")
-			return
-		}
-	}
-
-	// 2. Se é código + remote git → abre no GitHub
-	codeExts := map[string]bool{".py": true, ".js": true, ".ts": true, ".c": true, ".cpp": true, ".java": true, ".sql": true, ".html": true, ".css": true, ".rs": true, ".go": true}
-	hasCode := false
-	for _, f := range files {
-		if f.IsDir() {
-			continue
-		}
-		if codeExts[strings.ToLower(filepath.Ext(f.Name()))] {
-			hasCode = true
-			break
-		}
-	}
-
-	if hasCode {
-		remote, err := exec.Command("git", "-C", repoDir, "remote", "get-url", "origin").Output()
-		if err == nil && strings.TrimSpace(string(remote)) != "" {
-			baseURL := gitRemoteToURL(strings.TrimSpace(string(remote)))
-			branchOut, _ := exec.Command("git", "-C", repoDir, "rev-parse", "--abbrev-ref", "HEAD").Output()
-			branch := strings.TrimSpace(string(branchOut))
-			if branch == "" || branch == "HEAD" {
-				branch = "main"
-			}
-			url := fmt.Sprintf("%s/tree/%s/%s", baseURL, branch, folder)
-			openURL(url)
-			notify.Send("SUPACO · Resultado pronto 💻", fmt.Sprintf("%s\nCódigo no GitHub: %s", title, folder), "normal")
-			return
-		}
-	}
-
-	// 3. Fallback: abre a pasta
-	openURL(targetDir)
-	notify.Send("SUPACO · Resultado pronto 📁", fmt.Sprintf("%s\nPasta: %s", title, filepath.Join(repoDir, folder)), "normal")
+	_, _, _ = OpenSmartResult(repoDir, folder, title)
 }
 
-func gitRemoteToURL(remote string) string {
-	r := strings.TrimSuffix(remote, ".git")
-	if strings.HasPrefix(r, "git@github.com:") {
-		return "https://github.com/" + strings.TrimPrefix(r, "git@github.com:")
-	}
-	if strings.HasPrefix(r, "https://") {
-		if idx := strings.Index(r, "@github.com/"); idx != -1 {
-			return "https://github.com/" + r[idx+len("@github.com/"):]
-		}
-		return r
-	}
-	return r
-}
-
-func openURL(urlOrPath string) {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = exec.Command("open", urlOrPath)
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", urlOrPath)
-	default:
-		cmd = exec.Command("xdg-open", urlOrPath)
-	}
-	_ = cmd.Start()
-}

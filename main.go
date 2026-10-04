@@ -577,6 +577,15 @@ func runVigiar(args []string) {
 	case "status", "lista", "list":
 		runVigiarStatus(cfg)
 
+	case "abrir", "open", "o":
+		runVigiarAbrir(cfg, args[1:])
+
+	case "terminal", "term", "t":
+		runVigiarTerminal(cfg, args[1:])
+
+	case "nemo", "n":
+		runVigiarNemo(cfg, args[1:])
+
 	case "config":
 		runVigiarConfig(cfg, args[1:])
 
@@ -909,6 +918,66 @@ func runVigiarLive(cfg *config.Config, args []string) {
 			selected = ai.GetAutoRecord(selected.TaskID)
 		}
 	}
+}
+
+func selectAutoRecordByArg(args []string) *ai.AutoTaskRecord {
+	records := ai.ListAutoRecords()
+	if len(records) == 0 {
+		return nil
+	}
+	if len(args) > 0 {
+		if n, err := strconv.Atoi(args[0]); err == nil && n >= 1 && n <= len(records) {
+			return records[n-1]
+		}
+		for _, r := range records {
+			if r.TaskID == args[0] || strings.EqualFold(r.Title, args[0]) {
+				return r
+			}
+		}
+	}
+	return records[0]
+}
+
+func runVigiarAbrir(cfg *config.Config, args []string) {
+	rec := selectAutoRecordByArg(args)
+	if rec == nil {
+		fmt.Println(errStyle.Render("✗ Nenhuma atividade registrada."))
+		return
+	}
+	msg, _, err := ai.OpenSmartResult(rec.RepoDir, rec.Folder, rec.Title)
+	if err != nil {
+		fmt.Println(errStyle.Render("✗ ") + err.Error())
+		return
+	}
+	fmt.Println(okStyle.Render("✓ ") + msg)
+}
+
+func runVigiarTerminal(cfg *config.Config, args []string) {
+	rec := selectAutoRecordByArg(args)
+	if rec == nil {
+		fmt.Println(errStyle.Render("✗ Nenhuma atividade registrada."))
+		return
+	}
+	targetDir := filepath.Join(rec.RepoDir, rec.Folder)
+	if err := ai.OpenTerminal(targetDir); err != nil {
+		fmt.Println(errStyle.Render("✗ ") + err.Error())
+		return
+	}
+	fmt.Println(okStyle.Render("✓ ") + "Terminal aberto em: " + cmdStyle.Render(targetDir))
+}
+
+func runVigiarNemo(cfg *config.Config, args []string) {
+	rec := selectAutoRecordByArg(args)
+	if rec == nil {
+		fmt.Println(errStyle.Render("✗ Nenhuma atividade registrada."))
+		return
+	}
+	targetDir := filepath.Join(rec.RepoDir, rec.Folder)
+	if err := ai.OpenNemo(targetDir); err != nil {
+		fmt.Println(errStyle.Render("✗ ") + err.Error())
+		return
+	}
+	fmt.Println(okStyle.Render("✓ ") + "Pasta aberta no Nemo: " + cmdStyle.Render(targetDir))
 }
 
 func runVigiarStats(cfg *config.Config) {
