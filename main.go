@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/atotto/clipboard"
@@ -69,6 +70,8 @@ func main() {
 	switch cmd {
 	case "resolver", "fazer", "ativ":
 		runResolver(args[1:])
+	case "vigiar", "watch", "auto", "monitor":
+		runVigiar(args[1:])
 	case "entregar", "submeter", "turnin":
 		runEntregar(args[1:])
 	case "notificar", "notify", "alerta":
@@ -504,6 +507,202 @@ func runNotify() {
 	}
 }
 
+func runVigiar(args []string) {
+	cfg, _ := config.Load()
+	if cfg.AccessToken == "" && cfg.RefreshToken == "" && cfg.Senha == "" {
+		fmt.Println(errStyle.Render("✗ Não autenticado.") + " Execute 'supaco' para fazer login.")
+		os.Exit(1)
+	}
+
+	sub := ""
+	if len(args) > 0 {
+		sub = strings.ToLower(args[0])
+	}
+
+	switch sub {
+	case "worker", "exec":
+		if len(args) < 2 {
+			return
+		}
+		taskID := args[1]
+		svc := data.New(cfg)
+		snap := svc.FromCache()
+		if len(snap.Tasks) == 0 {
+			snap, _ = svc.RefreshOf(false, data.ResTasks)
+		}
+		var targetTask *api.Task
+		for _, t := range snap.Tasks {
+			if t.ID == taskID {
+				targetTask = &t
+				break
+			}
+		}
+		if targetTask == nil {
+			return
+		}
+		_, _ = ai.ResolveInBackground(*targetTask, svc.GoogleToken(), nil)
+		return
+
+	case "agora", "check", "run":
+		svc := data.New(cfg)
+
+		specificIdx := -1
+		forceAll := false
+		for _, a := range args[1:] {
+			if a == "--all" || a == "-a" {
+				forceAll = true
+			} else if n, err := strconv.Atoi(a); err == nil && n >= 1 {
+				specificIdx = n - 1
+			}
+		}
+
+		if specificIdx >= 0 {
+			snap := svc.FromCache()
+			if svc.NeedsRefreshOf(data.ResTasks) || len(snap.Tasks) == 0 {
+				snap, _ = svc.RefreshOf(false, data.ResTasks)
+			}
+			if snap == nil || specificIdx >= len(snap.Tasks) {
+				fmt.Println(errStyle.Render("✗ Atividade não encontrada."))
+				return
+			}
+			task := snap.Tasks[specificIdx]
+
+			execPath, _ := os.Executable()
+			if execPath == "" {
+				execPath = "supaco"
+			}
+			cmd := exec.Command(execPath, "vigiar", "worker", task.ID)
+			if runtime.GOOS == "linux" {
+				cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			}
+			if err := cmd.Start(); err != nil {
+				fmt.Println(errStyle.Render("✗ Erro ao iniciar processo: ") + err.Error())
+				return
+			}
+
+			fmt.Printf("🚀 Disparando resolução em segundo plano para: %s (%s)...\n", task.Title, task.Course)
+			fmt.Println(mutedStyle.Render("   Padrão: Claude Code -> Fallback: Gemini (Antigravity)"))
+			fmt.Println(okStyle.Render("✓ ") + fmt.Sprintf("Processo iniciado em segundo plano (PID %d)!", cmd.Process.Pid))
+			fmt.Println(mutedStyle.Render("  Acompanhe o log e status com: ") + cmdStyle.Render("supaco vigiar status"))
+			return
+		}
+
+		fmt.Println(cmdStyle.Render("🔍 Verificando novas atividades no Google Classroom..."))
+		n, err := ai.CheckAndDispatch(cfg, svc, forceAll, func(msg string) {
+			fmt.Println("  " + msg)
+		})
+		if err != nil {
+			fmt.Println(errStyle.Render("✗ ") + err.Error())
+			return
+		}
+		if n == 0 {
+			fmt.Println(okStyle.Render("✓ ") + "Nenhuma atividade nova pendente no momento.")
+			fmt.Println(mutedStyle.Render("  Dica: Para resolver uma atividade existente em 2º plano, use: ") + cmdStyle.Render("supaco vigiar agora <número>"))
+		} else {
+			fmt.Println(okStyle.Render("✓ ") + fmt.Sprintf("%d atividade(s) iniciada(s) em segundo plano! Acompanhe com: ", n) + cmdStyle.Render("supaco vigiar status"))
+		}
+
+	case "status", "lista", "list":
+		records := ai.ListAutoRecords()
+		if len(records) == 0 {
+			fmt.Println("Nenhuma atividade registrada no histórico de resolução automática.")
+			return
+		}
+		fmt.Println()
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("#A78BFA")).Bold(true).Render("🤖 HISTÓRICO DE RESOLUÇÃO AUTOMÁTICA EM SEGUNDO PLANO"))
+		fmt.Println()
+		for i, r := range records {
+			statusTag := ""
+			switch r.Status {
+			case ai.StatusCompleted:
+				statusTag = okStyle.Render("CONCLUÍDO")
+			case ai.StatusRunning:
+				statusTag = lipgloss.NewStyle().Foreground(lipgloss.Color("#38BDF8")).Bold(true).Render("RODANDO")
+			case ai.StatusFallbackGemini:
+				statusTag = lipgloss.NewStyle().Foreground(lipgloss.Color("#F59E0B")).Bold(true).Render("GEMINI (FALLBACK)")
+			case ai.StatusFailed:
+				statusTag = errStyle.Render("FALHOU")
+			default:
+				statusTag = mutedStyle.Render(string(r.Status))
+			}
+
+			fmt.Printf("  [%d] %s  ·  %s\n", i+1, lipgloss.NewStyle().Bold(true).Render(r.Title), r.Course)
+			fmt.Printf("      Status: %s  |  IA: %s  |  Início: %s\n", statusTag, cmdStyle.Render(r.ToolUsed), r.StartedAt.Format("02/01 15:04"))
+			fmt.Printf("      Pasta:  %s\n", mutedStyle.Render(filepath.Join(r.RepoDir, r.Folder)))
+			fmt.Printf("      Log:    %s\n\n", mutedStyle.Render(r.LogFile))
+		}
+
+	case "logs", "log":
+		records := ai.ListAutoRecords()
+		if len(records) == 0 {
+			fmt.Println("Nenhum log disponível.")
+			return
+		}
+		idx := 0
+		if len(args) > 1 {
+			if n, err := strconv.Atoi(args[1]); err == nil && n >= 1 && n <= len(records) {
+				idx = n - 1
+			}
+		}
+		r := records[idx]
+		content, err := os.ReadFile(r.LogFile)
+		if err != nil {
+			fmt.Printf("Não foi possível ler o log (%s): %v\n", r.LogFile, err)
+			return
+		}
+		fmt.Println(lipgloss.NewStyle().Bold(true).Render("📄 Log de: " + r.Title + " (" + r.Folder + ")"))
+		fmt.Println(string(content))
+
+	case "service", "servico", "serviço":
+		action := "status"
+		if len(args) > 1 {
+			action = strings.ToLower(args[1])
+		}
+		switch action {
+		case "install", "instalar":
+			if err := ai.InstallSystemdService(); err != nil {
+				fmt.Println(errStyle.Render("✗ Erro ao instalar serviço: ") + err.Error())
+			} else {
+				fmt.Println(okStyle.Render("✓ ") + "Serviço systemd instalado e iniciado com sucesso!")
+				fmt.Println(mutedStyle.Render("  O monitoramento agora roda silenciosamente no sistema, mesmo após reiniciar."))
+			}
+		case "stop", "parar":
+			_ = ai.StopService()
+			fmt.Println(okStyle.Render("✓ ") + "Serviço parado.")
+		case "start", "iniciar":
+			_ = ai.StartService()
+			fmt.Println(okStyle.Render("✓ ") + "Serviço iniciado.")
+		case "uninstall", "remover":
+			_ = ai.UninstallService()
+			fmt.Println(okStyle.Render("✓ ") + "Serviço removido.")
+		case "status":
+			out, _ := ai.ServiceStatus()
+			fmt.Println(out)
+		default:
+			fmt.Println("Uso: supaco vigiar service [install|status|start|stop|uninstall]")
+		}
+
+	default:
+		daemon := false
+		for _, a := range args {
+			if a == "--daemon" || a == "-d" {
+				daemon = true
+			}
+		}
+		if daemon {
+			_ = ai.StartWatcher(5*time.Minute, nil)
+		} else {
+			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("#A78BFA")).Bold(true).Render("👁 SUPACO WATCHER · Monitor de Atividades em Segundo Plano"))
+			fmt.Println(mutedStyle.Render("  Padrão: Claude Code (fallback automático para Gemini se esgotar limite)"))
+			fmt.Println()
+			_ = ai.StartWatcher(5*time.Minute, func(msg string) {
+				fmt.Println("  " + msg)
+			})
+		}
+	}
+}
+
+
 
 func ago(s *data.Snapshot) string {
 	if s.UpdatedAt.IsZero() {
@@ -613,6 +812,7 @@ func printHelp() {
 		{"notas", "Notas, médias e quanto precisa para passar"},
 		{"atividades", "Tarefas do Google Classroom + avaliações do SUAP"},
 		{"resolver", "Resolve atividade do Classroom com IA (agy, claude, codex)"},
+		{"vigiar", "Monitora Classroom e resolve atividades novas em 2º plano (Claude/Gemini)"},
 		{"entregar", "Copia link GitHub da atividade e abre no Classroom"},
 		{"notificar", "Envia alertas de prazos e limites de faltas no desktop"},
 		{"status", "Resumo geral"},

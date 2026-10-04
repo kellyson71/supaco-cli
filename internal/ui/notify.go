@@ -2,24 +2,15 @@ package ui
 
 import (
 	"fmt"
-	"os/exec"
 	"time"
 
 	"github.com/kellyson71/supaco-cli/internal/data"
+	"github.com/kellyson71/supaco-cli/internal/notify"
 )
 
 // SendNotification envia uma notificação nativa para o desktop Linux via notify-send
 func SendNotification(title, message, urgency string) error {
-	p, err := exec.LookPath("notify-send")
-	if err != nil {
-		return err
-	}
-	args := []string{"-a", "SUPACO", "-i", "dialog-information"}
-	if urgency != "" {
-		args = append(args, "-u", urgency)
-	}
-	args = append(args, title, message)
-	return exec.Command(p, args...).Run()
+	return notify.Send(title, message, urgency)
 }
 
 // NotifyStatus verifica atividades pendentes e riscos de faltas e emite notificações de desktop

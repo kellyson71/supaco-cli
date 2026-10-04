@@ -80,3 +80,69 @@ func TestFindCourseRepoReuse(t *testing.T) {
 		t.Errorf("esperado reaproveitar ATV-001-Fk-Insert-Select, obteve %s", folder)
 	}
 }
+
+func TestIsLimitError(t *testing.T) {
+	cases := []struct {
+		output   string
+		expected bool
+	}{
+		{"You've hit your monthly spend limit · raise it at claude.ai", true},
+		{"Rate limit exceeded: 429 Too Many Requests", true},
+		{"credit balance is too low", true},
+		{"quota exceeded for model", true},
+		{"All tests passed successfully!", false},
+		{"syntax error on line 42", false},
+	}
+
+	for _, c := range cases {
+		got := IsLimitError(c.output)
+		if got != c.expected {
+			t.Errorf("IsLimitError(%q) = %v, esperado %v", c.output, got, c.expected)
+		}
+	}
+}
+
+func TestBuildBackgroundPrompt(t *testing.T) {
+	task := api.Task{
+		Title:  "Atividade SQL",
+		Course: "Banco de Dados",
+	}
+	prompt := BuildBackgroundPrompt(task, "/fake/repo", "ATV-001-Sql")
+	if !strings.Contains(prompt, "AUTÔNOMO EM SEGUNDO PLANO") {
+		t.Error("prompt de background deve conter diretriz autônoma em segundo plano")
+	}
+	if !strings.Contains(prompt, "NÃO faça perguntas interativas") {
+		t.Error("prompt de background deve instruir a não fazer perguntas interativas")
+	}
+}
+
+func TestAutoState(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+
+	if IsTaskDoneOrRunning("task-123") {
+		t.Error("esperado task-123 não estar registrada inicialmente")
+	}
+
+	rec := &AutoTaskRecord{
+		TaskID:    "task-123",
+		Title:     "FK INSERT",
+		Course:    "Banco de Dados",
+		Status:    StatusRunning,
+		ToolUsed:  "claude",
+		StartedAt: time.Now(),
+	}
+	if err := SaveAutoRecord(rec); err != nil {
+		t.Fatalf("SaveAutoRecord falhou: %v", err)
+	}
+
+	if !IsTaskDoneOrRunning("task-123") {
+		t.Error("esperado task-123 estar como running")
+	}
+
+	loaded := GetAutoRecord("task-123")
+	if loaded == nil || loaded.Title != "FK INSERT" {
+		t.Errorf("registro carregado incorreto: %+v", loaded)
+	}
+}
+

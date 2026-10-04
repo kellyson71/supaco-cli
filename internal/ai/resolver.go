@@ -57,6 +57,15 @@ func AvailableTools() []ToolInfo {
 	return tools
 }
 
+func GetToolPath(id Tool) string {
+	for _, t := range AvailableTools() {
+		if t.ID == id && t.Available {
+			return t.Path
+		}
+	}
+	return string(id)
+}
+
 func BaseGithubDir() string {
 	home, _ := os.UserHomeDir()
 	p := filepath.Join(home, "Documentos", "Github")
@@ -165,6 +174,11 @@ func FindCourseRepo(courseName, taskTitle string) (repoDir string, nextFolder st
 		}
 		repoDir = filepath.Join(base, repoSlug)
 		_ = os.MkdirAll(repoDir, 0755)
+	}
+
+	// Garante que o repositório possua inicialização do git
+	if _, err := os.Stat(filepath.Join(repoDir, ".git")); os.IsNotExist(err) {
+		_ = exec.Command("git", "-C", repoDir, "init").Run()
 	}
 
 	taskSlug := slugify(taskTitle)
