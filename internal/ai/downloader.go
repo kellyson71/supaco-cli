@@ -28,6 +28,10 @@ func ExtractDriveID(rawURL string) string {
 	return ""
 }
 
+var (
+	ErrScopeDriveRequired = fmt.Errorf("requer escopo drive.readonly (execute 'supaco google login')")
+)
+
 type DownloadResult struct {
 	Title    string
 	FileName string
@@ -62,7 +66,7 @@ func downloadDirectURL(client *http.Client, url, destPath string) error {
 func downloadDriveFile(client *http.Client, fileID, token, destPath string) error {
 	// 1. Se temos token, tenta a API do Drive
 	if token != "" {
-		req, err := http.NewRequest("GET", "https://www.googleapis.com/drive/v3/files/"+fileID+"?alt=media", nil)
+		req, err := http.NewRequest("GET", "https://www.googleapis.com/drive/v3/files/"+fileID+"?alt=media&supportsAllDrives=true", nil)
 		if err == nil {
 			req.Header.Set("Authorization", "Bearer "+token)
 			resp, err := client.Do(req)
@@ -83,7 +87,7 @@ func downloadDriveFile(client *http.Client, fileID, token, destPath string) erro
 
 				// Para Google Docs que exigem /export (ex: Docs, Sheets, Slides)
 				if resp.StatusCode == 400 || (resp.StatusCode == 403 && strings.Contains(bodyStr, "cannot be downloaded")) {
-					reqExp, _ := http.NewRequest("GET", "https://www.googleapis.com/drive/v3/files/"+fileID+"/export?mimeType=application/pdf", nil)
+					reqExp, _ := http.NewRequest("GET", "https://www.googleapis.com/drive/v3/files/"+fileID+"/export?mimeType=application/pdf&supportsAllDrives=true", nil)
 					reqExp.Header.Set("Authorization", "Bearer "+token)
 					respExp, errExp := client.Do(reqExp)
 					if errExp == nil && respExp.StatusCode == 200 {
@@ -105,11 +109,17 @@ func downloadDriveFile(client *http.Client, fileID, token, destPath string) erro
 					}
 				}
 
-				if resp.StatusCode == 403 && (strings.Contains(bodyStr, "insufficientPermissions") || strings.Contains(bodyStr, "SCOPE_INSUFFICIENT")) {
-					return fmt.Errorf("requer escopo drive.readonly (execute 'supaco google login')")
+				if resp.StatusCode == 403 {
+					if strings.Contains(bodyStr, "insufficientPermissions") || strings.Contains(bodyStr, "SCOPE_INSUFFICIENT") {
+						return ErrScopeDriveRequired
+					}
+					if strings.Contains(bodyStr, "has not been used in project") || strings.Contains(bodyStr, "is disabled") {
+						return fmt.Errorf("Google Drive API não ativada no projeto Google Cloud. Ative em: https://console.cloud.google.com/apis/library/drive.googleapis.com")
+					}
+					return fmt.Errorf("acesso não autorizado pelo Google Drive (HTTP 403)")
 				}
-				if resp.StatusCode == 403 || resp.StatusCode == 401 {
-					return fmt.Errorf("acesso não autorizado pelo Google Drive (HTTP %d)", resp.StatusCode)
+				if resp.StatusCode == 401 {
+					return ErrScopeDriveRequired
 				}
 			}
 		}
@@ -137,9 +147,9 @@ func downloadDriveFile(client *http.Client, fileID, token, destPath string) erro
 	}
 
 	if token == "" {
-		return fmt.Errorf("requer login do Google Drive ('supaco google login')")
+		return ErrScopeDriveRequired
 	}
-	return fmt.Errorf("não foi possível baixar o arquivo do Drive (requer 'supaco google login')")
+	return ErrScopeDriveRequired
 }
 
 func DownloadTaskMaterials(t api.Task, targetDir, googleToken string) []DownloadResult {
@@ -160,6 +170,17 @@ func DownloadTaskMaterials(t api.Task, targetDir, googleToken string) []Download
 		}
 		destPath := filepath.Join(anexosDir, filename)
 
+		// Se já foi baixado com sucesso no disco, reaproveita sem refazer requisição de rede
+		if fi, err := os.Stat(destPath); err == nil && fi.Size() > 0 {
+			results = append(results, DownloadResult{
+				Title:    m.Title,
+				FileName: filename,
+				Path:     destPath,
+				Success:  true,
+			})
+			continue
+		}
+
 		driveID := ExtractDriveID(m.URL)
 		var err error
 
@@ -169,8 +190,10 @@ func DownloadTaskMaterials(t api.Task, targetDir, googleToken string) []Download
 			if !strings.Contains(m.URL, "drive.google.com") {
 				err = downloadDirectURL(client, m.URL, destPath)
 			} else {
-				err = fmt.Errorf("requer escopo drive.readonly (supaco google login)")
+				err = ErrScopeDriveRequired
 			}
+		} else if driveID != "" {
+			err = ErrScopeDriveRequired
 		}
 
 		if err == nil {

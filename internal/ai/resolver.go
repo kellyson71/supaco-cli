@@ -331,24 +331,7 @@ func RunInteractive(tool Tool, t api.Task, googleToken ...string) error {
 		tok = googleToken[0]
 	}
 
-	repoDir, nextFolder := FindCourseRepo(t.Course, t.Title)
-	targetDir := filepath.Join(repoDir, nextFolder)
-	_ = os.MkdirAll(targetDir, 0755)
-
-	var downloads []DownloadResult
-	if len(t.Materials) > 0 {
-		fmt.Println("\n📥 Baixando anexos da atividade...")
-		downloads = DownloadTaskMaterials(t, targetDir, tok)
-		for _, d := range downloads {
-			if d.Success {
-				fmt.Printf("   ✓ Salvo: %s\n     (%s)\n", d.FileName, d.Path)
-			} else {
-				fmt.Printf("   ⚠ Falha ao baixar %s: %v\n", d.Title, d.Error)
-			}
-		}
-	}
-
-	cmd, _, err := BuildCmd(tool, t, tok)
+	cmd, repoDir, err := BuildCmd(tool, t, tok)
 	if err != nil {
 		return err
 	}
@@ -356,8 +339,11 @@ func RunInteractive(tool Tool, t api.Task, googleToken ...string) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
+	_, nextFolder := FindCourseRepo(t.Course, t.Title)
+	targetDir := filepath.Join(repoDir, nextFolder)
+
 	fmt.Printf("\n📂 Repositório: %s\n", repoDir)
-	fmt.Printf("📁 Pasta criada: %s\n", targetDir)
-	fmt.Printf("🚀 Abrindo %s com permissão total (--dangerously-skip-permissions)...\n\n", tool)
+	fmt.Printf("📁 Pasta da atividade: %s\n", targetDir)
+	fmt.Printf("🚀 Abrindo %s com permissão total...\n\n", tool)
 	return cmd.Run()
 }

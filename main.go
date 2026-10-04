@@ -3,9 +3,11 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -224,37 +226,94 @@ func promptQuickResolver(snap *data.Snapshot, svc *data.Service) {
 		googleToken = svc.GoogleToken()
 	}
 
+	cfg, _ := config.Load()
 	defaultTool := ai.ToolAgy
-	if cfg, _ := config.Load(); cfg != nil && cfg.DefaultAI != "" {
+	if cfg != nil && cfg.DefaultAI != "" {
 		defaultTool = ai.Tool(cfg.DefaultAI)
 	}
+
+	var task api.Task
+	var tool ai.Tool
 
 	if line == "" || line == "s" || line == "sim" || line == "y" {
 		res, err := ui.SelectTaskAndTool(snap.Tasks, defaultTool, snap.Diaries)
 		if err != nil || res.Canceled {
 			return
 		}
-		if err := ai.RunInteractive(res.Tool, res.Task, googleToken); err != nil {
-			fmt.Println(errStyle.Render("✗ ") + err.Error())
+		task = res.Task
+		tool = res.Tool
+	} else {
+		n, err := strconv.Atoi(line)
+		if err != nil || n < 1 || n > len(snap.Tasks) {
+			return
 		}
-		return
+		task = snap.Tasks[n-1]
+		if task.Professor == "" {
+			task.Professor = ui.FindCourseProfessor(task.Course, snap.Diaries)
+		}
+		tool = selectAIToolInteractive()
+		if tool == "" {
+			return
+		}
 	}
 
-	n, err := strconv.Atoi(line)
-	if err != nil || n < 1 || n > len(snap.Tasks) {
-		return
-	}
-	task := snap.Tasks[n-1]
-	if task.Professor == "" {
-		task.Professor = ui.FindCourseProfessor(task.Course, snap.Diaries)
-	}
-	tool := selectAIToolInteractive()
-	if tool == "" {
-		return
-	}
+	googleToken = checkAndDownloadAttachments(task, cfg, svc)
 	if err := ai.RunInteractive(tool, task, googleToken); err != nil {
 		fmt.Println(errStyle.Render("✗ ") + err.Error())
 	}
+}
+
+func checkAndDownloadAttachments(task api.Task, cfg *config.Config, svc *data.Service) string {
+	if len(task.Materials) == 0 {
+		return ""
+	}
+	googleToken := ""
+	if svc != nil {
+		googleToken = svc.GoogleToken()
+	}
+
+	repoDir, nextFolder := ai.FindCourseRepo(task.Course, task.Title)
+	targetDir := filepath.Join(repoDir, nextFolder)
+	_ = os.MkdirAll(targetDir, 0755)
+
+	fmt.Println("\n📥 Baixando anexos da atividade...")
+	downloads := ai.DownloadTaskMaterials(task, targetDir, googleToken)
+	needsDriveAuth := false
+	for _, d := range downloads {
+		if d.Success {
+			fmt.Printf("   ✓ Salvo: %s\n     (%s)\n", d.FileName, d.Path)
+		} else {
+			fmt.Printf("   ⚠ %s: %v\n", d.Title, d.Error)
+			if errors.Is(d.Error, ai.ErrScopeDriveRequired) || strings.Contains(d.Error.Error(), "drive.readonly") {
+				needsDriveAuth = true
+			}
+		}
+	}
+
+	if needsDriveAuth && isTTY() {
+		fmt.Println()
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("#F59E0B")).Bold(true).Render("  ⚠ O Google Drive requer autorização para baixar esses arquivos."))
+		fmt.Print(cmdStyle.Render("  ▶ Deseja abrir o navegador e autorizar agora?") + mutedStyle.Render(" [S/n ou Enter]: "))
+		reader := bufio.NewReader(os.Stdin)
+		line, _ := reader.ReadString('\n')
+		line = strings.TrimSpace(strings.ToLower(line))
+		if line == "" || line == "s" || line == "sim" || line == "y" {
+			if err := runGoogleLogin(cfg); err == nil {
+				svc = data.New(cfg)
+				googleToken = svc.GoogleToken()
+				fmt.Println("\n📥 Baixando novamente os anexos da atividade...")
+				retryDownloads := ai.DownloadTaskMaterials(task, targetDir, googleToken)
+				for _, d := range retryDownloads {
+					if d.Success {
+						fmt.Printf("   ✓ Salvo: %s\n     (%s)\n", d.FileName, d.Path)
+					} else {
+						fmt.Printf("   ⚠ Falha ao baixar %s: %v\n", d.Title, d.Error)
+					}
+				}
+			}
+		}
+	}
+	return googleToken
 }
 
 func selectAIToolInteractive() ai.Tool {
@@ -292,8 +351,6 @@ func runResolver(args []string) {
 		fmt.Println("Nenhuma atividade pendente do Classroom. 🎉")
 		return
 	}
-
-	googleToken := svc.GoogleToken()
 
 	var taskIdx = -1
 	var tool ai.Tool
@@ -339,6 +396,7 @@ func runResolver(args []string) {
 		}
 	}
 
+	googleToken := checkAndDownloadAttachments(task, cfg, svc)
 	if err := ai.RunInteractive(tool, task, googleToken); err != nil {
 		fmt.Println(errStyle.Render("✗ ") + err.Error())
 	}
@@ -352,6 +410,32 @@ func ago(s *data.Snapshot) string {
 }
 
 // ── Google Classroom ──────────────────────────────────────────────────────────
+
+func runGoogleLogin(cfg *config.Config) error {
+	id, secret := cfg.GoogleClient()
+	if id == "" {
+		printGoogleSetup()
+		return fmt.Errorf("faltam credenciais do Google")
+	}
+	authURL, wait, err := api.GoogleLogin(api.GoogleCreds{ClientID: id, ClientSecret: secret})
+	if err != nil {
+		return err
+	}
+	fmt.Println(mutedStyle.Render("Abrindo o navegador para autorizar o acesso (Classroom e leitura de anexos do Drive)…"))
+	fmt.Println(mutedStyle.Render("Se não abrir, acesse:\n") + authURL + "\n")
+	openBrowser(authURL)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	tok, err := wait(ctx)
+	if err != nil {
+		return err
+	}
+	cfg.GoogleAccess, cfg.GoogleRefresh, cfg.GoogleExpiry = tok.Access, tok.Refresh, tok.Expiry
+	cfg.Save()
+	cache.Update(cfg.Matricula, func(c *cache.Cache) { c.Tasks = nil })
+	fmt.Println(okStyle.Render("✓ ") + "Google Classroom e Drive conectados com sucesso!\n")
+	return nil
+}
 
 func runGoogle(args []string) {
 	cfg, _ := config.Load()
@@ -376,30 +460,10 @@ func runGoogle(args []string) {
 		cfg.Save()
 		fmt.Println(okStyle.Render("✓ ") + "Credenciais salvas. Agora rode: " + cmdStyle.Render("supaco google login"))
 	case "login":
-		id, secret := cfg.GoogleClient()
-		if id == "" {
-			printGoogleSetup()
-			os.Exit(1)
-		}
-		authURL, wait, err := api.GoogleLogin(api.GoogleCreds{ClientID: id, ClientSecret: secret})
-		if err != nil {
+		if err := runGoogleLogin(cfg); err != nil {
 			fmt.Println(errStyle.Render("✗ ") + err.Error())
 			os.Exit(1)
 		}
-		fmt.Println(mutedStyle.Render("Abrindo o navegador para autorizar o acesso (somente leitura)…"))
-		fmt.Println(mutedStyle.Render("Se não abrir, acesse:\n") + authURL + "\n")
-		openBrowser(authURL)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		tok, err := wait(ctx)
-		if err != nil {
-			fmt.Println(errStyle.Render("✗ ") + err.Error())
-			os.Exit(1)
-		}
-		cfg.GoogleAccess, cfg.GoogleRefresh, cfg.GoogleExpiry = tok.Access, tok.Refresh, tok.Expiry
-		cfg.Save()
-		cache.Update(cfg.Matricula, func(c *cache.Cache) { c.Tasks = nil })
-		fmt.Println(okStyle.Render("✓ ") + "Google Classroom conectado. Veja com " + cmdStyle.Render("supaco atividades"))
 	default:
 		fmt.Println("uso: supaco google [login|logout|config]")
 		os.Exit(1)
