@@ -63,3 +63,20 @@ func TestBuildPrompt(t *testing.T) {
 		t.Error("prompt não contém a instrução de fazer perguntas")
 	}
 }
+
+func TestFindCourseRepoReuse(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+
+	githubDir := filepath.Join(tmp, "Documentos", "Github")
+	dbDir := filepath.Join(githubDir, "banco-de-dados")
+	_ = os.MkdirAll(filepath.Join(dbDir, "ATV-001-Fk-Insert-Select"), 0755)
+
+	repoDir, folder := FindCourseRepo("banco de dados", "FK INSERT SELECT")
+	if repoDir != dbDir {
+		t.Errorf("repoDir = %s, esperado %s", repoDir, dbDir)
+	}
+	if folder != "ATV-001-Fk-Insert-Select" {
+		t.Errorf("esperado reaproveitar ATV-001-Fk-Insert-Select, obteve %s", folder)
+	}
+}

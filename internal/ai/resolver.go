@@ -167,10 +167,26 @@ func FindCourseRepo(courseName, taskTitle string) (repoDir string, nextFolder st
 		_ = os.MkdirAll(repoDir, 0755)
 	}
 
-	// Detecta a próxima pasta ATV-XXX
+	taskSlug := slugify(taskTitle)
+	// Remove prefixos redundantes como "Atividade-" se slugify gerou
+	taskSlug = strings.TrimPrefix(taskSlug, "Atividade-")
+	if taskSlug == "" {
+		taskSlug = "Tarefa"
+	}
+
+	entries, _ := os.ReadDir(repoDir)
+
+	// 1. Se já existir uma pasta para esta mesma atividade, reaproveita
+	reExact := regexp.MustCompile(fmt.Sprintf(`(?i)^ATV-\d{3}-%s$`, regexp.QuoteMeta(taskSlug)))
+	for _, e := range entries {
+		if e.IsDir() && reExact.MatchString(e.Name()) {
+			return repoDir, e.Name()
+		}
+	}
+
+	// 2. Se não existir, detecta a próxima numeração sequencial ATV-XXX
 	re := regexp.MustCompile(`^ATV-(\d{3})`)
 	maxNum := 0
-	entries, _ := os.ReadDir(repoDir)
 	for _, e := range entries {
 		if e.IsDir() {
 			if m := re.FindStringSubmatch(e.Name()); len(m) > 1 {
@@ -181,14 +197,7 @@ func FindCourseRepo(courseName, taskTitle string) (repoDir string, nextFolder st
 		}
 	}
 
-	taskSlug := slugify(taskTitle)
-	// Remove prefixos redundantes como "Atividade-" se slugify gerou
-	taskSlug = strings.TrimPrefix(taskSlug, "Atividade-")
-	if taskSlug == "" {
-		taskSlug = "Tarefa"
-	}
 	nextFolder = fmt.Sprintf("ATV-%03d-%s", maxNum+1, taskSlug)
-
 	return repoDir, nextFolder
 }
 
