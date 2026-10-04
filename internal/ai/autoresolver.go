@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -75,9 +76,10 @@ Por favor, analise as instruções da atividade e os anexos transcritos acima e 
 }
 
 // ResolveInBackground orquestra a resolução em segundo plano:
-// 1. Tenta com Claude Code por padrão
-// 2. Se Claude falhar por limite de gastos / créditos / quota, faz fallback automático para Gemini (agy)
-func ResolveInBackground(task api.Task, googleToken string, onStatus func(string)) (*AutoTaskRecord, error) {
+// 1. Tenta com a IA preferida (claude por padrão)
+// 2. Se falhar por limite de gastos/créditos/quota, faz fallback automático para a outra IA
+// 3. Ao finalizar, abre o resultado automaticamente (PDF, código no GitHub, ou pasta)
+func ResolveInBackground(task api.Task, googleToken string, preferredTool Tool, pid int, onStatus func(string)) (*AutoTaskRecord, error) {
 	if onStatus == nil {
 		onStatus = func(string) {}
 	}
@@ -97,25 +99,33 @@ func ResolveInBackground(task api.Task, googleToken string, onStatus func(string
 	defer lf.Close()
 
 	rec := &AutoTaskRecord{
-		TaskID:    task.ID,
-		Title:     task.Title,
-		Course:    task.Course,
-		RepoDir:   repoDir,
-		Folder:    nextFolder,
-		StartedAt: time.Now(),
-		Status:    StatusRunning,
-		ToolUsed:  string(ToolClaude),
-		LogFile:   logFile,
+		TaskID:      task.ID,
+		Title:       task.Title,
+		Course:      task.Course,
+		Description: task.Description,
+		Due:         task.Due,
+		Link:        task.Link,
+		Late:        task.Late,
+		Professor:   task.Professor,
+		Materials:   task.Materials,
+		RepoDir:     repoDir,
+		Folder:      nextFolder,
+		StartedAt:   time.Now(),
+		Status:      StatusRunning,
+		ToolUsed:    string(preferredTool),
+		LogFile:     logFile,
+		PID:         pid,
 	}
 	_ = SaveAutoRecord(rec)
 
-	msgStart := fmt.Sprintf("[%s] Iniciando resolução automática em segundo plano para: %s (%s)\n",
-		time.Now().Format("15:04:05"), task.Title, task.Course)
+	toolName := toolDisplayName(preferredTool)
+	msgStart := fmt.Sprintf("[%s] Iniciando resolução automática: %s (%s) · IA: %s\n",
+		time.Now().Format("15:04:05"), task.Title, task.Course, toolName)
 	_, _ = lf.WriteString(msgStart)
 	onStatus(msgStart)
 
 	_ = notify.Send("SUPACO · Nova Atividade 🚀",
-		fmt.Sprintf("%s\n%s · Resolvendo em segundo plano com Claude...", task.Title, task.Course), "normal")
+		fmt.Sprintf("%s\n%s · Resolvendo em segundo plano com %s...", task.Title, task.Course, toolName), "normal")
 
 	// 1. Baixar anexos
 	var downloads []DownloadResult
@@ -133,87 +143,101 @@ func ResolveInBackground(task api.Task, googleToken string, onStatus func(string
 
 	prompt := BuildBackgroundPrompt(task, repoDir, nextFolder, downloads)
 
-	// 2. Executar Claude Code por padrão
-	claudePath := GetToolPath(ToolClaude)
-	_, _ = lf.WriteString(fmt.Sprintf("\n[%s] Executando Claude Code (%s)...\n", time.Now().Format("15:04:05"), claudePath))
+	// 2. Executar a IA preferida
+	primaryPath := GetToolPath(preferredTool)
+	_, _ = lf.WriteString(fmt.Sprintf("\n[%s] Executando %s (%s)...\n", time.Now().Format("15:04:05"), toolName, primaryPath))
 
-	var claudeBuf bytes.Buffer
-	claudeWriter := io.MultiWriter(lf, &claudeBuf)
+	var primaryBuf bytes.Buffer
+	primaryWriter := io.MultiWriter(lf, &primaryBuf)
 
-	cmdClaude := exec.Command(claudePath, "--dangerously-skip-permissions", "-p", prompt)
-	cmdClaude.Dir = repoDir
-	cmdClaude.Stdout = claudeWriter
-	cmdClaude.Stderr = claudeWriter
+	cmd := exec.Command(primaryPath, "--dangerously-skip-permissions", "-p", prompt)
+	cmd.Dir = repoDir
+	cmd.Stdout = primaryWriter
+	cmd.Stderr = primaryWriter
 
-	claudeErr := cmdClaude.Run()
-	claudeOutput := claudeBuf.String()
+	primaryErr := cmd.Run()
+	primaryOutput := primaryBuf.String()
 
-	// Verifica se Claude teve sucesso
-	if claudeErr == nil && !IsLimitError(claudeOutput) {
+	// Sucesso na IA preferida
+	if primaryErr == nil && !IsLimitError(primaryOutput) {
 		rec.Status = StatusCompleted
-		rec.ToolUsed = string(ToolClaude)
+		rec.ToolUsed = string(preferredTool)
 		rec.FinishedAt = time.Now()
 		_ = SaveAutoRecord(rec)
 
-		successMsg := fmt.Sprintf("[%s] Atividade resolvida com sucesso pelo Claude Code!\n", time.Now().Format("15:04:05"))
+		successMsg := fmt.Sprintf("[%s] Atividade resolvida com sucesso pelo %s!\n", time.Now().Format("15:04:05"), toolName)
 		_, _ = lf.WriteString(successMsg)
 		onStatus(successMsg)
 
 		_ = notify.Send("SUPACO · Atividade Concluída 🎉",
-			fmt.Sprintf("%s\nResolvida com sucesso pelo Claude!\nPasta: %s", task.Title, nextFolder), "normal")
+			fmt.Sprintf("%s\nResolvida pelo %s!\nAberta em: %s", task.Title, toolName, filepath.Join(repoDir, nextFolder)), "normal")
+
+		go openResultAfterResolution(repoDir, nextFolder, task.Title)
 		return rec, nil
 	}
 
-	// 3. Fallback para Gemini (Antigravity CLI) caso Claude esteja sem limite ou falhe
-	isLimit := IsLimitError(claudeOutput) || claudeErr != nil
+	// 3. Fallback para a outra IA (Claude ↔ Gemini)
+	fallbackTool := ToolAgy
+	if preferredTool == ToolAgy {
+		fallbackTool = ToolClaude
+	}
+	// Codex não tem fallback automático (não detecta limit de uso); só Claude↔Gemini
+	if preferredTool == ToolCodex {
+		fallbackTool = ToolAgy
+	}
+
+	isLimit := IsLimitError(primaryOutput) || primaryErr != nil
 	reason := "erro na execução"
 	if isLimit {
 		reason = "limite de cota/gastos atingido"
 	}
 
-	fallbackNotice := fmt.Sprintf("\n[%s] ⚠ Claude indisponível (%s). Redirecionando automaticamente para Gemini (Antigravity CLI)...\n\n",
-		time.Now().Format("15:04:05"), reason)
+	fallbackName := toolDisplayName(fallbackTool)
+	fallbackNotice := fmt.Sprintf("\n[%s] ⚠ %s indisponível (%s). Redirecionando automaticamente para %s...\n\n",
+		time.Now().Format("15:04:05"), toolName, reason, fallbackName)
 	_, _ = lf.WriteString(fallbackNotice)
 	onStatus(fallbackNotice)
 
 	rec.Status = StatusFallbackGemini
-	rec.ToolUsed = string(ToolAgy)
+	rec.ToolUsed = string(fallbackTool)
 	_ = SaveAutoRecord(rec)
 
-	_ = notify.Send("SUPACO · Limite do Claude Atingido ⚡",
-		fmt.Sprintf("Claude sem limite. Continuando resolução de '%s' com Gemini...", task.Title), "normal")
+	_ = notify.Send("SUPACO · Limite da IA Atingido ⚡",
+		fmt.Sprintf("%s sem limite. Continuando resolução com %s...", toolName, fallbackName), "normal")
 
-	agyPath := GetToolPath(ToolAgy)
-	_, _ = lf.WriteString(fmt.Sprintf("[%s] Executando Gemini / Antigravity CLI (%s)...\n", time.Now().Format("15:04:05"), agyPath))
+	fallbackPath := GetToolPath(fallbackTool)
+	_, _ = lf.WriteString(fmt.Sprintf("[%s] Executando %s (%s)...\n", time.Now().Format("15:04:05"), fallbackName, fallbackPath))
 
-	var agyBuf bytes.Buffer
-	agyWriter := io.MultiWriter(lf, &agyBuf)
+	var fallbackBuf bytes.Buffer
+	fallbackWriter := io.MultiWriter(lf, &fallbackBuf)
 
-	cmdAgy := exec.Command(agyPath, "--dangerously-skip-permissions", "-p", prompt)
-	cmdAgy.Dir = repoDir
-	cmdAgy.Stdout = agyWriter
-	cmdAgy.Stderr = agyWriter
+	cmdFallback := exec.Command(fallbackPath, "--dangerously-skip-permissions", "-p", prompt)
+	cmdFallback.Dir = repoDir
+	cmdFallback.Stdout = fallbackWriter
+	cmdFallback.Stderr = fallbackWriter
 
-	agyErr := cmdAgy.Run()
+	fallbackErr := cmdFallback.Run()
 
 	rec.FinishedAt = time.Now()
-	if agyErr == nil {
+	if fallbackErr == nil && !IsLimitError(fallbackBuf.String()) {
 		rec.Status = StatusCompleted
-		rec.ToolUsed = string(ToolAgy)
+		rec.ToolUsed = string(fallbackTool)
 		_ = SaveAutoRecord(rec)
 
-		doneMsg := fmt.Sprintf("[%s] Atividade resolvida com sucesso pelo Gemini (Antigravity)!\n", time.Now().Format("15:04:05"))
+		doneMsg := fmt.Sprintf("[%s] Atividade resolvida com sucesso pelo %s!\n", time.Now().Format("15:04:05"), fallbackName)
 		_, _ = lf.WriteString(doneMsg)
 		onStatus(doneMsg)
 
 		_ = notify.Send("SUPACO · Atividade Concluída 🎉",
-			fmt.Sprintf("%s\nResolvida com sucesso pelo Gemini!\nPasta: %s", task.Title, nextFolder), "normal")
+			fmt.Sprintf("%s\nResolvida pelo %s!\nAberta em: %s", task.Title, fallbackName, filepath.Join(repoDir, nextFolder)), "normal")
+
+		go openResultAfterResolution(repoDir, nextFolder, task.Title)
 		return rec, nil
 	}
 
 	// Ambas as ferramentas falharam
 	rec.Status = StatusFailed
-	rec.Error = fmt.Sprintf("Claude: %v | Gemini: %v", claudeErr, agyErr)
+	rec.Error = fmt.Sprintf("%s: %v | %s: %v", toolName, primaryErr, fallbackName, fallbackErr)
 	_ = SaveAutoRecord(rec)
 
 	failMsg := fmt.Sprintf("[%s] Falha na resolução da atividade. Veja os logs em %s\n", time.Now().Format("15:04:05"), logFile)
@@ -223,5 +247,107 @@ func ResolveInBackground(task api.Task, googleToken string, onStatus func(string
 	_ = notify.Send("SUPACO · Falha na Resolução ✗",
 		fmt.Sprintf("Não foi possível resolver '%s'. Verifique o log em %s", task.Title, logFile), "critical")
 
-	return rec, agyErr
+	return rec, fallbackErr
+}
+
+func toolDisplayName(t Tool) string {
+	switch t {
+	case ToolAgy:
+		return "Gemini (Antigravity)"
+	case ToolClaude:
+		return "Claude Code"
+	case ToolCodex:
+		return "Codex CLI"
+	}
+	return string(t)
+}
+
+// ── Auto-open do resultado ─────────────────────────────────────────────────────
+// Após a resolução, abre o resultado apropriado:
+//   - PDF → abre com visualizador padrão
+//   - Código + GitHub → abre a URL no navegador
+//   - Demais → abre a pasta no gerenciador de arquivos
+
+func openResultAfterResolution(repoDir, folder, title string) {
+	targetDir := filepath.Join(repoDir, folder)
+	// Pequena pausa para os arquivos aparecerem
+	time.Sleep(2 * time.Second)
+
+	files, err := os.ReadDir(targetDir)
+	if err != nil {
+		return
+	}
+
+	// 1. Busca um PDF
+	for _, f := range files {
+		if f.IsDir() {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(f.Name()))
+		if ext == ".pdf" {
+			openURL(targetDir + "/" + f.Name())
+			notify.Send("SUPACO · Resultado pronto 📄", fmt.Sprintf("%s\nPDF aberto: %s", title, f.Name()), "normal")
+			return
+		}
+	}
+
+	// 2. Se é código + remote git → abre no GitHub
+	codeExts := map[string]bool{".py": true, ".js": true, ".ts": true, ".c": true, ".cpp": true, ".java": true, ".sql": true, ".html": true, ".css": true, ".rs": true, ".go": true}
+	hasCode := false
+	for _, f := range files {
+		if f.IsDir() {
+			continue
+		}
+		if codeExts[strings.ToLower(filepath.Ext(f.Name()))] {
+			hasCode = true
+			break
+		}
+	}
+
+	if hasCode {
+		remote, err := exec.Command("git", "-C", repoDir, "remote", "get-url", "origin").Output()
+		if err == nil && strings.TrimSpace(string(remote)) != "" {
+			baseURL := gitRemoteToURL(strings.TrimSpace(string(remote)))
+			branchOut, _ := exec.Command("git", "-C", repoDir, "rev-parse", "--abbrev-ref", "HEAD").Output()
+			branch := strings.TrimSpace(string(branchOut))
+			if branch == "" || branch == "HEAD" {
+				branch = "main"
+			}
+			url := fmt.Sprintf("%s/tree/%s/%s", baseURL, branch, folder)
+			openURL(url)
+			notify.Send("SUPACO · Resultado pronto 💻", fmt.Sprintf("%s\nCódigo no GitHub: %s", title, folder), "normal")
+			return
+		}
+	}
+
+	// 3. Fallback: abre a pasta
+	openURL(targetDir)
+	notify.Send("SUPACO · Resultado pronto 📁", fmt.Sprintf("%s\nPasta: %s", title, filepath.Join(repoDir, folder)), "normal")
+}
+
+func gitRemoteToURL(remote string) string {
+	r := strings.TrimSuffix(remote, ".git")
+	if strings.HasPrefix(r, "git@github.com:") {
+		return "https://github.com/" + strings.TrimPrefix(r, "git@github.com:")
+	}
+	if strings.HasPrefix(r, "https://") {
+		if idx := strings.Index(r, "@github.com/"); idx != -1 {
+			return "https://github.com/" + r[idx+len("@github.com/"):]
+		}
+		return r
+	}
+	return r
+}
+
+func openURL(urlOrPath string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", urlOrPath)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", urlOrPath)
+	default:
+		cmd = exec.Command("xdg-open", urlOrPath)
+	}
+	_ = cmd.Start()
 }

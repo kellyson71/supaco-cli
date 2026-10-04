@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -25,6 +26,13 @@ type Config struct {
 
 	// DefaultAI define o agente de IA padrão (agy, claude, codex)
 	DefaultAI string `json:"default_ai,omitempty"`
+
+	// Vigiar (auto-resolve de tarefas do Classroom)
+	VigiarInterval      string   `json:"vigiar_interval,omitempty"`       // "5m"
+	VigiarAutoResolve   bool     `json:"vigiar_auto_resolve,omitempty"`  // true
+	VigiarTool          string   `json:"vigiar_tool,omitempty"`          // "claude"
+	VigiarIgnoreCourses []string      `json:"vigiar_ignore_courses,omitempty"`
+	VigiarNotify        bool     `json:"vigiar_notify,omitempty"`        // true
 }
 
 func Dir() string {
@@ -47,6 +55,16 @@ func Load() (*Config, error) {
 	}
 	var cfg Config
 	err = json.Unmarshal(data, &cfg)
+
+	// Aplica defaults para campos ausentes em configs antigas
+	var raw map[string]json.RawMessage
+	_ = json.Unmarshal(data, &raw)
+	if _, ok := raw["vigiar_auto_resolve"]; !ok {
+		cfg.VigiarAutoResolve = true
+	}
+	if _, ok := raw["vigiar_notify"]; !ok {
+		cfg.VigiarNotify = true
+	}
 	return &cfg, err
 }
 
@@ -94,4 +112,45 @@ func (c *Config) GoogleClient() (id, secret string) {
 		secret = v
 	}
 	return
+}
+
+// ── Vigiar settings (com defaults seguros) ─────────────────────────────────────
+
+// WatchInterval devolve o intervalo de checagem do watcher.
+// Padrão: 5 minutos. Valores < 10s são forçados para 5 min.
+func (c *Config) WatchInterval() time.Duration {
+	if c == nil || c.VigiarInterval == "" {
+		return 5 * time.Minute
+	}
+	d, err := time.ParseDuration(c.VigiarInterval)
+	if err != nil || d < 10*time.Second {
+		return 5 * time.Minute
+	}
+	return d
+}
+
+// IsAutoResolve diz se novas tasks do Classroom devem ser resolvidas automaticamente.
+func (c *Config) IsAutoResolve() bool {
+	return c != nil && c.VigiarAutoResolve
+}
+
+// WatchTool devolve a IA preferida para auto-resolução (padrão: claude).
+func (c *Config) WatchTool() string {
+	if c == nil || c.VigiarTool == "" {
+		return "claude"
+	}
+	return c.VigiarTool
+}
+
+// ShouldIgnoreCourse filtra disciplinas que o usuário não quer monitorar.
+func (c *Config) ShouldIgnoreCourse(course string) bool {
+	if c == nil {
+		return false
+	}
+	for _, ig := range c.VigiarIgnoreCourses {
+		if strings.EqualFold(strings.TrimSpace(ig), strings.TrimSpace(course)) {
+			return true
+		}
+	}
+	return false
 }

@@ -31,19 +31,45 @@ func CheckAndDispatch(cfg *config.Config, svc *data.Service, forceAll bool, onSt
 		return 0, nil
 	}
 
+	// Se auto-resolve está desativado, só avisa
+	if cfg != nil && !cfg.IsAutoResolve() {
+		newTasks := 0
+		for _, task := range snap.Tasks {
+			if cfg.ShouldIgnoreCourse(task.Course) {
+				continue
+			}
+			if !IsTaskDoneOrRunning(task.ID) {
+				newTasks++
+			}
+		}
+		if newTasks > 0 {
+			onStatus(fmt.Sprintf("[%s] Detectadas %d nova(s) atividade(s), mas auto-resolve está desativado.", time.Now().Format("15:04:05"), newTasks))
+		}
+		return 0, nil
+	}
+
 	dispatched := 0
 	googleToken := svc.GoogleToken()
+
+	// Usa a IA preferida da config (padrão: claude)
+	preferredTool := ToolClaude
+	if cfg != nil && cfg.VigiarTool != "" {
+		preferredTool = Tool(cfg.VigiarTool)
+	}
 
 	for _, task := range snap.Tasks {
 		if !forceAll && IsTaskDoneOrRunning(task.ID) {
 			continue
 		}
+		if cfg != nil && cfg.ShouldIgnoreCourse(task.Course) {
+			onStatus(fmt.Sprintf("[%s] Ignorando (curso na lista de exclusão): %s", time.Now().Format("15:04:05"), task.Title))
+			continue
+		}
 		onStatus(fmt.Sprintf("[%s] Nova atividade detectada: %s (%s)", time.Now().Format("15:04:05"), task.Title, task.Course))
 		dispatched++
 
-		// Dispara em goroutine para não bloquear o loop de verificação
 		go func(t api.Task) {
-			_, _ = ResolveInBackground(t, googleToken, onStatus)
+			_, _ = ResolveInBackground(t, googleToken, preferredTool, os.Getpid(), onStatus)
 		}(task)
 	}
 
@@ -65,7 +91,10 @@ func StartWatcher(interval time.Duration, onStatus func(string)) error {
 	}
 	svc := data.New(cfg)
 
-	onStatus(fmt.Sprintf("[%s] Monitor de atividades iniciado (checagem a cada %v).", time.Now().Format("15:04:05"), interval))
+	onStatus(fmt.Sprintf("[%s] Monitor iniciado (checagem a cada %v).", time.Now().Format("15:04:05"), interval))
+	if !cfg.IsAutoResolve() {
+		onStatus(fmt.Sprintf("[%s] Auto-resolve DESATIVADO — novas atividades serão detectadas mas não resolvidas.", time.Now().Format("15:04:05")))
+	}
 	onStatus("Procurando novas atividades no Google Classroom...")
 
 	// Checagem inicial imediata
@@ -104,6 +133,7 @@ func InstallSystemdService() error {
 		execPath = filepath.Join(home, ".local", "bin", "supaco")
 	}
 
+	logFile := filepath.Join(config.Dir(), "logs", "watcher.log")
 	serviceContent := fmt.Sprintf(`[Unit]
 Description=SUPACO - Monitor de Atividades e Resolução em Segundo Plano
 After=network-online.target
@@ -115,10 +145,12 @@ Restart=always
 RestartSec=60
 Environment=DISPLAY=:1
 Environment=WAYLAND_DISPLAY=wayland-1
+StandardOutput=append:%s
+StandardError=append:%s
 
 [Install]
 WantedBy=default.target
-`, execPath)
+`, execPath, logFile, logFile)
 
 	serviceFile := filepath.Join(serviceDir, "supaco-watcher.service")
 	if err := os.WriteFile(serviceFile, []byte(serviceContent), 0644); err != nil {

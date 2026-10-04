@@ -22,6 +22,7 @@ import (
 	"github.com/kellyson71/supaco-cli/internal/cache"
 	"github.com/kellyson71/supaco-cli/internal/config"
 	"github.com/kellyson71/supaco-cli/internal/data"
+	"github.com/kellyson71/supaco-cli/internal/notify"
 	"github.com/kellyson71/supaco-cli/internal/ui"
 )
 
@@ -32,7 +33,42 @@ var (
 	mutedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#94A3B8"))
 	okStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#34D399")).Bold(true)
 	cmdStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#22D3EE")).Bold(true)
+	cWatchBrand = lipgloss.Color("#7C3AED")
 )
+
+func boolStr(b bool) string {
+	if b {
+		return okStyle.Render("ativado")
+	}
+	return mutedStyle.Render("desativado")
+}
+
+func waitForKeypress(timeout time.Duration) bool {
+	if !term.IsTerminal(os.Stdin.Fd()) {
+		time.Sleep(timeout)
+		return false
+	}
+	oldState, err := term.MakeRaw(os.Stdin.Fd())
+	if err != nil {
+		time.Sleep(timeout)
+		return false
+	}
+	defer term.Restore(os.Stdin.Fd(), oldState)
+
+	ch := make(chan struct{}, 1)
+	go func() {
+		var b [1]byte
+		_, _ = os.Stdin.Read(b[:])
+		ch <- struct{}{}
+	}()
+
+	select {
+	case <-ch:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
 
 // o "posso faltar?" usa notas, avaliações, tarefas e o histórico de aulas lançadas
 const (
@@ -521,184 +557,612 @@ func runVigiar(args []string) {
 
 	switch sub {
 	case "worker", "exec":
-		if len(args) < 2 {
-			return
-		}
-		taskID := args[1]
-		svc := data.New(cfg)
-		snap := svc.FromCache()
-		if len(snap.Tasks) == 0 {
-			snap, _ = svc.RefreshOf(false, data.ResTasks)
-		}
-		var targetTask *api.Task
-		for _, t := range snap.Tasks {
-			if t.ID == taskID {
-				targetTask = &t
-				break
-			}
-		}
-		if targetTask == nil {
-			return
-		}
-		_, _ = ai.ResolveInBackground(*targetTask, svc.GoogleToken(), nil)
-		return
+		runVigiarWorker(cfg, args[1:])
 
 	case "agora", "check", "run":
-		svc := data.New(cfg)
+		runVigiarAgora(cfg, args[1:])
 
-		specificIdx := -1
-		forceAll := false
-		for _, a := range args[1:] {
-			if a == "--all" || a == "-a" {
-				forceAll = true
-			} else if n, err := strconv.Atoi(a); err == nil && n >= 1 {
-				specificIdx = n - 1
-			}
-		}
+	case "live", "tail":
+		runVigiarLive(cfg, args[1:])
 
-		if specificIdx >= 0 {
-			snap := svc.FromCache()
-			if svc.NeedsRefreshOf(data.ResTasks) || len(snap.Tasks) == 0 {
-				snap, _ = svc.RefreshOf(false, data.ResTasks)
-			}
-			if snap == nil || specificIdx >= len(snap.Tasks) {
-				fmt.Println(errStyle.Render("✗ Atividade não encontrada."))
-				return
-			}
-			task := snap.Tasks[specificIdx]
+	case "stats":
+		runVigiarStats(cfg)
 
-			execPath, _ := os.Executable()
-			if execPath == "" {
-				execPath = "supaco"
-			}
-			cmd := exec.Command(execPath, "vigiar", "worker", task.ID)
-			if runtime.GOOS == "linux" {
-				cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-			}
-			if err := cmd.Start(); err != nil {
-				fmt.Println(errStyle.Render("✗ Erro ao iniciar processo: ") + err.Error())
-				return
-			}
+	case "stop", "parar":
+		runVigiarStop(cfg, args)
 
-			fmt.Printf("🚀 Disparando resolução em segundo plano para: %s (%s)...\n", task.Title, task.Course)
-			fmt.Println(mutedStyle.Render("   Padrão: Claude Code -> Fallback: Gemini (Antigravity)"))
-			fmt.Println(okStyle.Render("✓ ") + fmt.Sprintf("Processo iniciado em segundo plano (PID %d)!", cmd.Process.Pid))
-			fmt.Println(mutedStyle.Render("  Acompanhe o log e status com: ") + cmdStyle.Render("supaco vigiar status"))
-			return
-		}
-
-		fmt.Println(cmdStyle.Render("🔍 Verificando novas atividades no Google Classroom..."))
-		n, err := ai.CheckAndDispatch(cfg, svc, forceAll, func(msg string) {
-			fmt.Println("  " + msg)
-		})
-		if err != nil {
-			fmt.Println(errStyle.Render("✗ ") + err.Error())
-			return
-		}
-		if n == 0 {
-			fmt.Println(okStyle.Render("✓ ") + "Nenhuma atividade nova pendente no momento.")
-			fmt.Println(mutedStyle.Render("  Dica: Para resolver uma atividade existente em 2º plano, use: ") + cmdStyle.Render("supaco vigiar agora <número>"))
-		} else {
-			fmt.Println(okStyle.Render("✓ ") + fmt.Sprintf("%d atividade(s) iniciada(s) em segundo plano! Acompanhe com: ", n) + cmdStyle.Render("supaco vigiar status"))
-		}
+	case "retry", "refazer":
+		runVigiarRetry(cfg, args)
 
 	case "status", "lista", "list":
-		records := ai.ListAutoRecords()
-		if len(records) == 0 {
-			fmt.Println("Nenhuma atividade registrada no histórico de resolução automática.")
-			return
-		}
-		fmt.Println()
-		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("#A78BFA")).Bold(true).Render("🤖 HISTÓRICO DE RESOLUÇÃO AUTOMÁTICA EM SEGUNDO PLANO"))
-		fmt.Println()
-		for i, r := range records {
-			statusTag := ""
-			switch r.Status {
-			case ai.StatusCompleted:
-				statusTag = okStyle.Render("CONCLUÍDO")
-			case ai.StatusRunning:
-				statusTag = lipgloss.NewStyle().Foreground(lipgloss.Color("#38BDF8")).Bold(true).Render("RODANDO")
-			case ai.StatusFallbackGemini:
-				statusTag = lipgloss.NewStyle().Foreground(lipgloss.Color("#F59E0B")).Bold(true).Render("GEMINI (FALLBACK)")
-			case ai.StatusFailed:
-				statusTag = errStyle.Render("FALHOU")
-			default:
-				statusTag = mutedStyle.Render(string(r.Status))
-			}
+		runVigiarStatus(cfg)
 
-			fmt.Printf("  [%d] %s  ·  %s\n", i+1, lipgloss.NewStyle().Bold(true).Render(r.Title), r.Course)
-			fmt.Printf("      Status: %s  |  IA: %s  |  Início: %s\n", statusTag, cmdStyle.Render(r.ToolUsed), r.StartedAt.Format("02/01 15:04"))
-			fmt.Printf("      Pasta:  %s\n", mutedStyle.Render(filepath.Join(r.RepoDir, r.Folder)))
-			fmt.Printf("      Log:    %s\n\n", mutedStyle.Render(r.LogFile))
-		}
+	case "config":
+		runVigiarConfig(cfg, args[1:])
+
+	case "help", "--help", "-h":
+		fmt.Println(ui.RenderWatchHelp())
 
 	case "logs", "log":
-		records := ai.ListAutoRecords()
-		if len(records) == 0 {
-			fmt.Println("Nenhum log disponível.")
-			return
-		}
-		idx := 0
-		if len(args) > 1 {
-			if n, err := strconv.Atoi(args[1]); err == nil && n >= 1 && n <= len(records) {
-				idx = n - 1
-			}
-		}
-		r := records[idx]
-		content, err := os.ReadFile(r.LogFile)
-		if err != nil {
-			fmt.Printf("Não foi possível ler o log (%s): %v\n", r.LogFile, err)
-			return
-		}
-		fmt.Println(lipgloss.NewStyle().Bold(true).Render("📄 Log de: " + r.Title + " (" + r.Folder + ")"))
-		fmt.Println(string(content))
+		runVigiarLogs(cfg, args)
 
 	case "service", "servico", "serviço":
-		action := "status"
-		if len(args) > 1 {
-			action = strings.ToLower(args[1])
-		}
-		switch action {
-		case "install", "instalar":
-			if err := ai.InstallSystemdService(); err != nil {
-				fmt.Println(errStyle.Render("✗ Erro ao instalar serviço: ") + err.Error())
-			} else {
-				fmt.Println(okStyle.Render("✓ ") + "Serviço systemd instalado e iniciado com sucesso!")
-				fmt.Println(mutedStyle.Render("  O monitoramento agora roda silenciosamente no sistema, mesmo após reiniciar."))
-			}
-		case "stop", "parar":
-			_ = ai.StopService()
-			fmt.Println(okStyle.Render("✓ ") + "Serviço parado.")
-		case "start", "iniciar":
-			_ = ai.StartService()
-			fmt.Println(okStyle.Render("✓ ") + "Serviço iniciado.")
-		case "uninstall", "remover":
-			_ = ai.UninstallService()
-			fmt.Println(okStyle.Render("✓ ") + "Serviço removido.")
-		case "status":
-			out, _ := ai.ServiceStatus()
-			fmt.Println(out)
-		default:
-			fmt.Println("Uso: supaco vigiar service [install|status|start|stop|uninstall]")
-		}
+		runVigiarService(cfg, args[1:])
 
 	default:
+		// Sem subcomando → inicia o watcher
 		daemon := false
+		raw := false
 		for _, a := range args {
 			if a == "--daemon" || a == "-d" {
 				daemon = true
 			}
+			if a == "--raw" || a == "--plain" {
+				raw = true
+			}
 		}
 		if daemon {
-			_ = ai.StartWatcher(5*time.Minute, nil)
-		} else {
-			fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("#A78BFA")).Bold(true).Render("👁 SUPACO WATCHER · Monitor de Atividades em Segundo Plano"))
-			fmt.Println(mutedStyle.Render("  Padrão: Claude Code (fallback automático para Gemini se esgotar limite)"))
+			_ = ai.StartWatcher(0, nil)
+		} else if raw || !isTTY() {
+			header := lipgloss.NewStyle().Foreground(lipgloss.Color("#A78BFA")).Bold(true).Render("👁 SUPACO WATCHER · Monitor de Atividades em Segundo Plano")
+			fmt.Println(header)
+			fmt.Println(mutedStyle.Render(fmt.Sprintf("  Intervalo: %s · IA: %s · Auto-resolve: %s",
+				cfg.WatchInterval(), ui.ToolLabel(cfg.WatchTool()), boolStr(cfg.IsAutoResolve()))))
 			fmt.Println()
-			_ = ai.StartWatcher(5*time.Minute, func(msg string) {
+			_ = ai.StartWatcher(0, func(msg string) {
 				fmt.Println("  " + msg)
 			})
+		} else {
+			if err := ui.RunWatchTUI(cfg); err != nil {
+				fmt.Fprintf(os.Stderr, "Erro: %v\n", err)
+			}
 		}
+	}
+}
+
+func runVigiarWorker(cfg *config.Config, args []string) {
+	if len(args) < 1 {
+		return
+	}
+	taskID := args[0]
+
+	svc := data.New(cfg)
+	snap := svc.FromCache()
+	if len(snap.Tasks) == 0 {
+		snap, _ = svc.RefreshOf(false, data.ResTasks)
+	}
+	var targetTask *api.Task
+	for _, t := range snap.Tasks {
+		if t.ID == taskID {
+			targetTask = &t
+			break
+		}
+	}
+	if targetTask == nil {
+		rec := ai.GetAutoRecord(taskID)
+		if rec == nil {
+			return
+		}
+		targetTask = &api.Task{
+			ID:          rec.TaskID,
+			Title:       rec.Title,
+			Course:      rec.Course,
+			Description: rec.Description,
+			Due:         rec.Due,
+			Link:        rec.Link,
+			Late:        rec.Late,
+			Professor:   rec.Professor,
+			Materials:   rec.Materials,
+		}
+	}
+
+	// Resolve a ferramenta preferida da config (ou override via --tool)
+	preferredTool := ai.Tool(cfg.WatchTool())
+	for i := 1; i < len(args); i++ {
+		if args[i] == "--tool" && i+1 < len(args) {
+			preferredTool = ai.Tool(args[i+1])
+		}
+	}
+	if preferredTool == "" {
+		preferredTool = ai.ToolClaude
+	}
+
+	if cfg.VigiarNotify {
+		_ = notify.SendDesktop("SUPACO · Auto-Resolve Iniciado", targetTask.Title, "normal")
+	}
+
+	_, _ = ai.ResolveInBackground(*targetTask, svc.GoogleToken(), preferredTool, os.Getpid(), func(msg string) {
+		fmt.Fprint(os.Stderr, "  "+msg+"\r\n")
+	})
+}
+
+func runVigiarAgora(cfg *config.Config, args []string) {
+	svc := data.New(cfg)
+
+	specificIdx := -1
+	forceAll := false
+	for _, a := range args {
+		if a == "--all" || a == "-a" {
+			forceAll = true
+		} else if n, err := strconv.Atoi(a); err == nil && n >= 1 {
+			specificIdx = n - 1
+		}
+	}
+
+	if specificIdx >= 0 {
+		snap := svc.FromCache()
+		if svc.NeedsRefreshOf(data.ResTasks) || len(snap.Tasks) == 0 {
+			snap, _ = svc.RefreshOf(false, data.ResTasks)
+		}
+		if snap == nil || specificIdx >= len(snap.Tasks) {
+			fmt.Println(errStyle.Render("✗ Atividade não encontrada."))
+			return
+		}
+		task := snap.Tasks[specificIdx]
+		if task.Professor == "" {
+			task.Professor = ui.FindCourseProfessor(task.Course, snap.Diaries)
+		}
+
+		repoDir, nextFolder := ai.FindCourseRepo(task.Course, task.Title)
+
+		execPath, _ := os.Executable()
+		if execPath == "" {
+			execPath = "supaco"
+		}
+
+		// Monta comando do worker
+		cmdArgs := []string{"vigiar", "worker", task.ID, "--tool", cfg.WatchTool()}
+		cmd := exec.Command(execPath, cmdArgs...)
+		if runtime.GOOS == "linux" {
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		}
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			fmt.Println(errStyle.Render("✗ Erro ao iniciar processo: ") + err.Error())
+			return
+		}
+
+		// Card visual: tarefa + pasta + IA
+		shortPath := filepath.Join(repoDir, nextFolder)
+		if home, _ := os.UserHomeDir(); home != "" {
+			shortPath = strings.Replace(shortPath, home, "~", 1)
+		}
+
+		fmt.Println()
+		fmt.Println(lipgloss.NewStyle().Foreground(lipgloss.Color("#A78BFA")).Bold(true).Render("🚀 AUTO-RESOLUÇÃO DISPARADA"))
+		fmt.Printf("  %s\n", lipgloss.NewStyle().Bold(true).Render(task.Title))
+		fmt.Printf("  %s\n", mutedStyle.Render(task.Course))
+		if task.Due.IsZero() {
+			fmt.Printf("  %s\n", mutedStyle.Render("sem prazo"))
+		} else {
+			fmt.Printf("  %s\n", mutedStyle.Render("Prazo: " + task.Due.Format("02/01 15:04")))
+		}
+		fmt.Printf("  %s  %s\n", cmdStyle.Render("IA:"), ui.ToolLabel(cfg.WatchTool())+" (fallback automático)")
+		fmt.Printf("  %s  %s\n", cmdStyle.Render("Pasta:"), mutedStyle.Render(shortPath))
+		fmt.Println()
+		fmt.Println(okStyle.Render("✓ ") + fmt.Sprintf("Processo em segundo plano (PID %d).", cmd.Process.Pid))
+		fmt.Println(mutedStyle.Render("  Acompanhe em tempo real com: ") + cmdStyle.Render(fmt.Sprintf("supaco vigiar live %s", task.ID)))
+		fmt.Println(mutedStyle.Render("  Ou veja o histórico: ") + cmdStyle.Render("supaco vigiar status"))
+		return
+	}
+
+	// Sem número: roda CheckAndDispatch
+	fmt.Println(cmdStyle.Render("🔍 Verificando novas atividades no Google Classroom..."))
+	n, err := ai.CheckAndDispatch(cfg, svc, forceAll, func(msg string) {
+		fmt.Println("  " + msg)
+	})
+	if err != nil {
+		fmt.Println(errStyle.Render("✗ ") + err.Error())
+		return
+	}
+	if n == 0 {
+		fmt.Println(okStyle.Render("✓ ") + "Nenhuma atividade nova pendente no momento.")
+		fmt.Println(mutedStyle.Render("  Dica: Para resolver uma atividade existente em 2º plano, use: ") + cmdStyle.Render("supaco vigiar agora <número>"))
+	} else {
+		fmt.Println(okStyle.Render("✓ ") + fmt.Sprintf("%d atividade(s) iniciada(s) em segundo plano! Acompanhe com: ", n) + cmdStyle.Render("supaco vigiar status"))
+	}
+}
+
+func runVigiarStatus(cfg *config.Config) {
+	records := ai.ListAutoRecords()
+	tick := 0
+	for {
+		out := ui.RenderWatchStatus(records, termWidth(), tick)
+		fmt.Print("\033[2J\033[H")
+		fmt.Print(out)
+		fmt.Print("\n  q sair\n")
+
+		// Se não há nada rodando, só mostra uma vez
+		hasRunning := false
+		for _, r := range records {
+			if r.Status == ai.StatusRunning {
+				hasRunning = true
+				break
+			}
+		}
+		if !hasRunning {
+			return
+		}
+
+		// Aguarda tecla ou 30s de timeout
+		if !waitForKeypress(30 * time.Second) {
+			tick++
+			// Recarrega records para atualizar spinner
+			records = ai.ListAutoRecords()
+			continue
+		}
+		// Tecla pressionada: sai
+		return
+	}
+}
+
+func runVigiarLive(cfg *config.Config, args []string) {
+	records := ai.ListAutoRecords()
+	if len(records) == 0 {
+		fmt.Println(mutedStyle.Render("Nenhuma atividade registrada."))
+		fmt.Println(mutedStyle.Render("Dispare uma com: ") + cmdStyle.Render("supaco vigiar agora <número>"))
+		return
+	}
+
+	// Seleciona a tarefa: por número, por ID, ou a primeira running
+	var selected *ai.AutoTaskRecord
+	if len(args) > 0 {
+		// Tenta por número
+		if n, err := strconv.Atoi(args[0]); err == nil && n >= 1 && n <= len(records) {
+			selected = records[n-1]
+		} else {
+			// Tenta por ID
+			for _, r := range records {
+				if r.TaskID == args[0] {
+					selected = r
+					break
+				}
+			}
+		}
+	}
+	if selected == nil {
+		// Procura a primeira running
+		for _, r := range records {
+			if r.Status == ai.StatusRunning {
+				selected = r
+				break
+			}
+		}
+	}
+	if selected == nil {
+		// Usa a mais recente
+		selected = records[0]
+	}
+
+	if selected.Status != ai.StatusRunning && selected.Status != ai.StatusCompleted && selected.Status != ai.StatusFailed {
+		if selected.Status == ai.StatusPending {
+			// Mostra mensagem de espera
+			fmt.Println(mutedStyle.Render("Esta atividade ainda não começou."))
+			return
+		}
+	}
+
+	// Salva estado do terminal
+	oldState, err := term.MakeRaw(os.Stdin.Fd())
+	if err != nil {
+		// Fallback: modo não-raw, polling simples
+		fmt.Println(lipgloss.NewStyle().Bold(true).Render("📄 " + selected.Title + " (" + selected.Folder + ")"))
+		fmt.Println(mutedStyle.Render("  (live tail pressionando Ctrl+C para sair)"))
+		fmt.Println()
+		tick := 0
+		for {
+			content, _ := os.ReadFile(selected.LogFile)
+			out := ui.RenderWatchLive(selected, string(content), tick, termWidth(), 24)
+			fmt.Print("\033[2J\033[H")
+			fmt.Print(out)
+			tick++
+			time.Sleep(500 * time.Millisecond)
+			if selected.Status != ai.StatusRunning {
+				break
+			}
+			selected = ai.GetAutoRecord(selected.TaskID)
+		}
+		return
+	}
+	defer term.Restore(os.Stdin.Fd(), oldState)
+
+	// Goroutine para ler teclas
+	quit := make(chan bool, 1)
+	go func() {
+		buf := make([]byte, 3)
+		for {
+			n, _ := os.Stdin.Read(buf)
+			if n > 0 {
+				if buf[0] == 'q' || buf[0] == 27 { // q ou ESC
+					quit <- true
+					return
+				}
+			}
+		}
+	}()
+
+	tick := 0
+	for {
+		select {
+		case <-quit:
+			return
+		default:
+		}
+
+		content, _ := os.ReadFile(selected.LogFile)
+		w, h, _ := term.GetSize(os.Stderr.Fd())
+		if w <= 0 {
+			w = 100
+		}
+		if h <= 0 {
+			h = 24
+		}
+		out := ui.RenderWatchLive(selected, string(content), tick, w, h)
+		fmt.Print("\033[2J\033[H")
+		fmt.Print(out)
+
+		select {
+		case <-quit:
+			return
+		case <-time.After(500 * time.Millisecond):
+			tick++
+			selected = ai.GetAutoRecord(selected.TaskID)
+		}
+	}
+}
+
+func runVigiarStats(cfg *config.Config) {
+	stats := ai.ComputeAutoStats()
+	w := termWidth()
+	if w > 120 {
+		w = 120
+	}
+	fmt.Println()
+	fmt.Print(ui.RenderWatchStats(stats, w))
+	fmt.Println()
+}
+
+func runVigiarStop(cfg *config.Config, args []string) {
+	if len(args) < 2 {
+		fmt.Println(errStyle.Render("✗ Uso: supaco vigiar stop <número>") + "\n" + mutedStyle.Render("  Ex: supaco vigiar stop 2"))
+		return
+	}
+	records := ai.ListAutoRecords()
+	idx, err := strconv.Atoi(args[1])
+	if err != nil || idx < 1 || idx > len(records) {
+		fmt.Println(errStyle.Render("✗ Número inválido."))
+		return
+	}
+	rec := records[idx-1]
+	if err := ai.StopAutoTask(rec.TaskID); err != nil {
+		fmt.Println(errStyle.Render("✗ ") + err.Error())
+		return
+	}
+	fmt.Println(okStyle.Render("✓ ") + "Interrompida: " + rec.Title)
+}
+
+func runVigiarRetry(cfg *config.Config, args []string) {
+	if len(args) < 2 {
+		fmt.Println(errStyle.Render("✗ Uso: supaco vigiar retry <número>") + "\n" + mutedStyle.Render("  Ex: supaco vigiar retry 3"))
+		return
+	}
+	records := ai.ListAutoRecords()
+	idx, err := strconv.Atoi(args[1])
+	if err != nil || idx < 1 || idx > len(records) {
+		fmt.Println(errStyle.Render("✗ Número inválido."))
+		return
+	}
+	rec := records[idx-1]
+	if rec.Status == ai.StatusRunning {
+		fmt.Println(errStyle.Render("✗ Atividade já está em andamento."))
+		return
+	}
+	svc := data.New(cfg)
+	tool := ai.Tool(cfg.WatchTool())
+	if tool == "" {
+		tool = ai.ToolClaude
+	}
+	if err := ai.RetryAutoTask(rec.TaskID, svc.GoogleToken(), func(msg string) {
+		fmt.Println("  " + msg)
+	}); err != nil {
+		fmt.Println(errStyle.Render("✗ ") + err.Error())
+		return
+	}
+	fmt.Println(okStyle.Render("✓ ") + "Reiniciando: " + rec.Title)
+	fmt.Println(mutedStyle.Render("  Acompanhe com: ") + cmdStyle.Render(fmt.Sprintf("supaco vigiar live %s", rec.TaskID)))
+}
+
+func runVigiarLogs(cfg *config.Config, args []string) {
+	records := ai.ListAutoRecords()
+	if len(records) == 0 {
+		fmt.Println("Nenhum log disponível.")
+		return
+	}
+	idx := 0
+	if len(args) > 1 {
+		if n, err := strconv.Atoi(args[1]); err == nil && n >= 1 && n <= len(records) {
+			idx = n - 1
+		}
+	}
+	r := records[idx]
+	content, err := os.ReadFile(r.LogFile)
+	if err != nil {
+		fmt.Printf("Não foi possível ler o log (%s): %v\n", r.LogFile, err)
+		return
+	}
+	header := lipgloss.NewStyle().Bold(true).Foreground(cWatchBrand).Render("📄 LOG — " + r.Title + " (" + r.Folder + ")")
+	fmt.Println()
+	fmt.Println(header)
+	fmt.Println(string(content))
+}
+
+func runVigiarService(cfg *config.Config, args []string) {
+	action := "status"
+	if len(args) > 0 {
+		action = strings.ToLower(args[0])
+	}
+	switch action {
+	case "install", "instalar", "i":
+		if err := ai.InstallSystemdService(); err != nil {
+			fmt.Println(errStyle.Render("✗ Erro ao instalar serviço: ") + err.Error())
+		} else {
+			fmt.Println(okStyle.Render("✓ ") + "Serviço systemd instalado e iniciado com sucesso!")
+			fmt.Println(mutedStyle.Render(fmt.Sprintf("  Monitorando a cada %s. Logs em ~/.config/supaco/logs/watcher.log", cfg.WatchInterval())))
+		}
+	case "stop", "parar":
+		_ = ai.StopService()
+		fmt.Println(okStyle.Render("✓ ") + "Serviço parado.")
+	case "start", "iniciar":
+		_ = ai.StartService()
+		fmt.Println(okStyle.Render("✓ ") + "Serviço iniciado.")
+	case "uninstall", "remover":
+		_ = ai.UninstallService()
+		fmt.Println(okStyle.Render("✓ ") + "Serviço removido.")
+	case "status":
+		out, _ := ai.ServiceStatus()
+		fmt.Println(out)
+	default:
+		fmt.Println("Uso: supaco vigiar service [install|status|start|stop|uninstall]")
+	}
+}
+
+func runVigiarConfig(cfg *config.Config, args []string) {
+	if len(args) == 0 {
+		// Mostra config atual
+		fmt.Println()
+		fmt.Println(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#A78BFA")).Render("⚙ SUPACO WATCH — CONFIGURAÇÕES"))
+		fmt.Println()
+		fmt.Printf("  %-22s %s\n", cmdStyle.Render("interval"), cfg.WatchInterval())
+		fmt.Printf("  %-22s %s\n", cmdStyle.Render("auto"), boolStr(cfg.IsAutoResolve()))
+		fmt.Printf("  %-22s %s\n", cmdStyle.Render("tool"), cfg.WatchTool())
+		fmt.Printf("  %-22s %s\n", cmdStyle.Render("notify"), boolStr(cfg.VigiarNotify))
+		if len(cfg.VigiarIgnoreCourses) > 0 {
+			fmt.Printf("  %-22s %s\n", cmdStyle.Render("ignore-courses"), strings.Join(cfg.VigiarIgnoreCourses, ", "))
+		} else {
+			fmt.Printf("  %-22s %s\n", cmdStyle.Render("ignore-courses"), mutedStyle.Render("(nenhuma)"))
+		}
+		fmt.Println()
+		fmt.Println(mutedStyle.Render("  Comandos:"))
+		fmt.Println(mutedStyle.Render("    supaco vigiar config interval <duracao>   (ex: 10m, 2h, 30s)"))
+		fmt.Println(mutedStyle.Render("    supaco vigiar config auto <on|off>"))
+		fmt.Println(mutedStyle.Render("    supaco vigiar config tool <claude|agy|codex>"))
+		fmt.Println(mutedStyle.Render("    supaco vigiar config notify <on|off>"))
+		fmt.Println(mutedStyle.Render("    supaco vigiar config ignore add <curso>"))
+		fmt.Println(mutedStyle.Render("    supaco vigiar config ignore rm <curso>"))
+		return
+	}
+
+	key := strings.ToLower(args[0])
+	switch key {
+	case "interval", "intervalo":
+		if len(args) < 2 {
+			fmt.Println(mutedStyle.Render(fmt.Sprintf("  intervalo atual: %s", cfg.WatchInterval())))
+			return
+		}
+		d, err := time.ParseDuration(args[1])
+		if err != nil || d < 10*time.Second {
+			fmt.Println(errStyle.Render("✗ Duração inválida. Use: 30s, 5m, 10m, 1h, etc."))
+			os.Exit(1)
+		}
+		cfg.VigiarInterval = args[1]
+		cfg.Save()
+		fmt.Println(okStyle.Render("✓ ") + "Intervalo definido para " + cmdStyle.Render(args[1]))
+
+	case "auto", "autoresolver":
+		if len(args) < 2 {
+			fmt.Println(mutedStyle.Render(fmt.Sprintf("  auto-resolve: %s", boolStr(cfg.IsAutoResolve()))))
+			return
+		}
+		val := strings.ToLower(args[1])
+		cfg.VigiarAutoResolve = (val == "on" || val == "true" || val == "s" || val == "sim")
+		cfg.Save()
+		fmt.Println(okStyle.Render("✓ ") + "Auto-resolve " + boolStr(cfg.VigiarAutoResolve))
+
+	case "tool", "ia":
+		if len(args) < 2 {
+			fmt.Println(mutedStyle.Render(fmt.Sprintf("  tool atual: %s", cfg.WatchTool())))
+			return
+		}
+		tool := strings.ToLower(args[1])
+		if tool != "claude" && tool != "agy" && tool != "codex" {
+			fmt.Println(errStyle.Render("✗ Tool inválida. Use: claude | agy | codex"))
+			os.Exit(1)
+		}
+		cfg.VigiarTool = tool
+		cfg.Save()
+		fmt.Println(okStyle.Render("✓ ") + "IA preferida: " + cmdStyle.Render(ui.ToolLabel(tool)))
+
+	case "notify", "notificacao":
+		if len(args) < 2 {
+			fmt.Println(mutedStyle.Render(fmt.Sprintf("  notificações: %s", boolStr(cfg.VigiarNotify))))
+			return
+		}
+		val := strings.ToLower(args[1])
+		cfg.VigiarNotify = (val == "on" || val == "true" || val == "s" || val == "sim")
+		cfg.Save()
+		fmt.Println(okStyle.Render("✓ ") + "Notificações " + boolStr(cfg.VigiarNotify))
+
+	case "ignore", "ignorar":
+		handleIgnoreConfig(cfg, args[1:])
+
+	default:
+		fmt.Println(errStyle.Render("✗ Opção desconhecida: ") + key)
+		fmt.Println(mutedStyle.Render("  Opções: interval, auto, tool, notify, ignore"))
+	}
+}
+
+func handleIgnoreConfig(cfg *config.Config, args []string) {
+	if len(args) == 0 {
+		if len(cfg.VigiarIgnoreCourses) > 0 {
+			for _, c := range cfg.VigiarIgnoreCourses {
+				fmt.Println("  " + mutedStyle.Render("✕ ") + c)
+			}
+		} else {
+			fmt.Println(mutedStyle.Render("  Nenhuma disciplina ignorada."))
+		}
+		return
+	}
+	action := strings.ToLower(args[0])
+	switch action {
+	case "add", "adicionar":
+		if len(args) < 2 {
+			fmt.Println(errStyle.Render("✗ Uso: supaco vigiar config ignore add <curso>"))
+			os.Exit(1)
+		}
+		course := strings.Join(args[1:], " ")
+		for _, c := range cfg.VigiarIgnoreCourses {
+			if strings.EqualFold(c, course) {
+				fmt.Println(errStyle.Render("✗ Curso já na lista de ignore."))
+				return
+			}
+		}
+		cfg.VigiarIgnoreCourses = append(cfg.VigiarIgnoreCourses, course)
+		cfg.Save()
+		fmt.Println(okStyle.Render("✓ ") + "Adicionado: " + cmdStyle.Render(course))
+
+	case "rm", "remove", "remover":
+		if len(args) < 2 {
+			fmt.Println(errStyle.Render("✗ Uso: supaco vigiar config ignore rm <curso>"))
+			os.Exit(1)
+		}
+		course := strings.Join(args[1:], " ")
+		idx := -1
+		for i, c := range cfg.VigiarIgnoreCourses {
+			if strings.EqualFold(c, course) {
+				idx = i
+				break
+			}
+		}
+		if idx == -1 {
+			fmt.Println(errStyle.Render("✗ Curso não encontrado na lista de ignore."))
+			return
+		}
+		cfg.VigiarIgnoreCourses = append(cfg.VigiarIgnoreCourses[:idx], cfg.VigiarIgnoreCourses[idx+1:]...)
+		cfg.Save()
+		fmt.Println(okStyle.Render("✓ ") + "Removido: " + cmdStyle.Render(course))
+
+	default:
+		fmt.Println(errStyle.Render("✗ Uso: supaco vigiar config ignore <add|rm> <curso>"))
 	}
 }
 

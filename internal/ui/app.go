@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -384,6 +385,42 @@ func (a *App) updateMain(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return a, nil
 			}
+		case "v":
+			if a.tab == tabActivities {
+				acts := activities(a.snap)
+				if a.cursor < len(acts) && acts[a.cursor].task != nil {
+					task := acts[a.cursor].task
+					execPath, err := os.Executable()
+					if err != nil {
+						execPath = "supaco"
+					}
+					cmd := exec.Command(execPath, "vigiar", "worker", task.ID)
+					cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+					if err := cmd.Start(); err != nil {
+						a.status = "Erro ao iniciar worker: " + err.Error()
+					} else {
+						toolName := ToolLabel(a.cfg.WatchTool())
+						a.status = fmt.Sprintf("Auto-resolução iniciada em 2º plano (%s) para '%s'!", toolName, truncate(task.Title, 25))
+					}
+					a.render(false)
+					return a, nil
+				}
+			}
+		case "V":
+			if a.tab == tabActivities {
+				execPath, err := os.Executable()
+				if err != nil {
+					execPath = "supaco"
+				}
+				cmd := exec.Command(execPath, "vigiar")
+				cmd.Stdin = os.Stdin
+				cmd.Stdout = os.Stdout
+				cmd.Stderr = os.Stderr
+				return a, tea.ExecProcess(cmd, func(err error) tea.Msg {
+					a.render(false)
+					return nil
+				})
+			}
 		case "enter", "a":
 			if a.tab == tabActivities {
 				acts := activities(a.snap)
@@ -685,7 +722,7 @@ func (a *App) footer() string {
 	hints := "←→ abas · ↑↓ rolar · r atualizar · z zueira · q sair"
 	switch a.tab {
 	case tabActivities:
-		hints = "←→ abas · ↑↓ sel · enter resolver (agy) · c claude · x codex · o navegador · q sair"
+		hints = "←→ abas · ↑↓ sel · enter resolver · v auto-resolver (2º plano) · V painel vigiar · o navegador · q sair"
 	case tabWeek:
 		if a.snap != nil && len(a.snap.Adjustments) > 0 {
 			hints = "←→ abas · [ ] escolher ajuste · c está certo · +/− hora · x desfazer · q sair"

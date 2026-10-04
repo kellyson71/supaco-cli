@@ -17,3 +17,8 @@ func Send(title, message, urgency string) error {
 	args = append(args, title, message)
 	return exec.Command(p, args...).Run()
 }
+
+// SendDesktop é um alias para Send.
+func SendDesktop(title, message, urgency string) error {
+	return Send(title, message, urgency)
+}

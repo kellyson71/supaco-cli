@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/kellyson71/supaco-cli/internal/ai"
 	"github.com/kellyson71/supaco-cli/internal/api"
 	"github.com/kellyson71/supaco-cli/internal/data"
 	"github.com/kellyson71/supaco-cli/internal/zueira"
@@ -294,7 +295,22 @@ func activityRow(a activity, w int, selected bool, idx int) []string {
 		cursor = sAccent.Render("▌ ")
 		titleStyle = sBold
 	}
-	due := chip(label, t)
+	var autoBadge string
+	if a.task != nil {
+		if rec := ai.GetAutoRecord(a.task.ID); rec != nil {
+			switch rec.Status {
+			case ai.StatusCompleted:
+				autoBadge = " " + pill("✓ RESOLVIDO", ToneOK)
+			case ai.StatusRunning:
+				autoBadge = " " + pill("⚙ RODANDO", ToneInfo)
+			case ai.StatusFallbackGemini:
+				autoBadge = " " + pill("⚡ GEMINI", ToneWarn)
+			case ai.StatusFailed:
+				autoBadge = " " + pill("✗ FALHOU", ToneBad)
+			}
+		}
+	}
+	due := chip(label, t) + autoBadge
 
 	// Metadados da segunda linha (Disciplina, Professor, Anexos)
 	var metaParts []string
