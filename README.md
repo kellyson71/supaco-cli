@@ -32,6 +32,42 @@ Veja suas aulas, frequência, notas e notificações direto no terminal — sem 
 | 📝 **Notas do Semestre** | Notas por etapa e médias parciais/finais. |
 | 👤 **Meu Perfil** | Dados acadêmicos, IRA e progresso de conclusão do curso. |
 | 🔔 **Notificações** | Mensagens não lidas enviadas pelo SUAP. |
+| 🧩 **Atividades** | Tarefas pendentes do **Google Classroom (GSA)** + próximas avaliações do SUAP, agrupadas por prazo. |
+
+**Painel interativo:** `←/→` ou `1–8` trocam de aba, `↑/↓` rolam (em *Atividades*, selecionam; `o` abre no navegador), `r` atualiza. Os dados aparecem na hora (cache) e são renovados em segundo plano.
+
+### Google Classroom (opcional)
+
+O Google exige um app OAuth próprio para ler o Classroom. É um passo único:
+
+1. No [Google Cloud Console](https://console.cloud.google.com), crie um projeto e ative a **Google Classroom API**.
+2. Tela de consentimento: tipo *Externo*, adicione seu e-mail como usuário de teste.
+3. Credenciais → ID do cliente OAuth → tipo **App para computador**.
+4. `supaco google config <client_id> <client_secret>` e depois `supaco google login`.
+
+Depois disso `supaco atividades` (ou a aba *Atividades*) mostra as tarefas. `supaco google logout` desconecta.
+
+#### Resolver atividades com IA (`agy`, `claude`, `codex`)
+
+Você pode resolver qualquer tarefa pendente do Classroom diretamente com o seu agente de IA preferido:
+
+- **Via linha de comando rápida:**
+  ```bash
+  supaco resolver           # menu interativo de seleção de tarefa e ferramenta
+  supaco resolver 1         # resolve a tarefa 1 com agy (padrão)
+  supaco resolver 1 claude  # resolve a tarefa 1 com o Claude Code
+  supaco resolver 1 codex   # resolve a tarefa 1 com o Codex CLI
+  ```
+  Ao executar `supaco atividades`, você também pode digitar o número da tarefa diretamente no rodapé para iniciar a resolução.
+
+- **No painel interativo (`supaco`):**
+  Na aba **Atividades** (tecla `7`), navegue com `↑/↓` e use os atalhos:
+  - `Enter` ou `a`: Resolve com **Antigravity CLI (`agy`)**
+  - `c`: Resolve com **Claude Code (`claude`)**
+  - `x`: Resolve com **Codex CLI (`codex`)**
+  - `o`: Abre o link original no navegador
+
+O Supaco localiza ou cria o repositório da matéria em `~/Documentos/Github`, calcula a próxima pasta sequencial no padrão `ATV-XXX-Nome-Da-Atividade` (ex: `ATV-008-...`), injeta todas as orientações acadêmicas e abre o agente interativo.
 
 ---
 

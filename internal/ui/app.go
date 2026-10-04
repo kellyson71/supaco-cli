@@ -2,198 +2,170 @@ package ui
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
 	"strings"
-	"sync"
+	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/kellyson71/supaco-cli/internal/ai"
 	"github.com/kellyson71/supaco-cli/internal/api"
 	"github.com/kellyson71/supaco-cli/internal/cache"
 	"github.com/kellyson71/supaco-cli/internal/config"
+	"github.com/kellyson71/supaco-cli/internal/data"
 )
-
-// ── Screens ───────────────────────────────────────────────────────────────────
 
 type screen int
 
 const (
 	screenLogin screen = iota
-	screenLoading
-	screenSessionExpired
-	screenMenu
-	screenToday
-	screenWeek
-	screenAbsences
-	screenGrades
-	screenProfile
-	screenNotifications
+	screenSplash
+	screenExpired
+	screenMain
 )
 
-// ── Messages ──────────────────────────────────────────────────────────────────
+type tab int
+
+const (
+	tabHome tab = iota
+	tabToday
+	tabWeek
+	tabAbsences
+	tabGrades
+	tabActivities
+	tabProfile
+	tabMessages
+	tabSkip
+	tabCount
+)
+
+var tabNames = [tabCount]string{"Início", "Hoje", "Semana", "Faltas", "Notas", "Atividades", "Perfil", "Msgs", "Faltar?"}
+
+const maxContentWidth = 104
+
+// ── Mensagens ─────────────────────────────────────────────────────────────────
 
 type loginSuccessMsg struct{ access, refresh string }
 type loginErrMsg struct{ err string }
-
-type dataLoadedMsg struct {
-	academic   *api.AcademicData
-	diaries    []api.Diary
-	completion *api.CompletionReqs
-	messages   *api.MessagesResponse
-	semestre   string
+type refreshMsg struct {
+	snap *data.Snapshot
+	err  error
 }
+type tickMsg time.Time
 
-type dataErrMsg struct {
-	err            string
-	sessionExpired bool
-}
-
-type reloginSuccessMsg struct{}
-
-// ── Menu Items ────────────────────────────────────────────────────────────────
-
-type menuItem struct {
-	icon   string
-	label  string
-	target screen
-	badge  string
-}
-
-// ── App Model ─────────────────────────────────────────────────────────────────
+// ── Modelo ────────────────────────────────────────────────────────────────────
 
 type App struct {
-	screen screen
-	width  int
-	height int
+	screen        screen
+	width, height int
 
-	// Login
-	login loginModel
+	cfg *config.Config
+	svc *data.Service
 
-	// Session expired screen
-	sessionExpiredLembrar bool
+	snap       *data.Snapshot
+	refreshing bool
+	status     string // aviso curto no rodapé
+	spinner    spinner.Model
 
-	// Loading
-	spinner  spinner.Model
-	loadMsg  string
+	login           loginModel
+	expiredRemember bool
 
-	// Data
-	client     *api.Client
-	cfg        *config.Config
-	academic   *api.AcademicData
-	diaries    []api.Diary
-	completion *api.CompletionReqs
-	messages   *api.MessagesResponse
-	semestre   string
-	errMsg     string
-
-	// Menu
-	menuItems  []menuItem
-	menuCursor int
-
-	// Content viewport
-	viewport  viewport.Model
-	viewReady bool
+	tab      tab
+	roll     int // "outra frase" na aba Faltar?
+	shiftSel int // troca de horário selecionada na aba Semana
+	cursor   int // item selecionado em Atividades
+	viewport viewport.Model
+	ready    bool
 }
 
 func NewApp() *App {
-	s := spinner.New()
-	s.Spinner = spinner.Dot
-	s.Style = lipgloss.NewStyle().Foreground(purple)
-
-	app := &App{spinner: s}
+	sp := spinner.New()
+	sp.Spinner = spinner.MiniDot
+	sp.Style = fg(cAccent)
 
 	cfg, _ := config.Load()
-	app.cfg = cfg
-	app.login = newLoginModel()
+	Zueira = !cfg.Serio
+	a := &App{cfg: cfg, spinner: sp, login: newLoginModel()}
+	a.svc = data.New(cfg)
 
-	app.client = api.NewClient()
-	app.client.OnRefresh = func(access, refresh string) {
-		app.cfg.AccessToken = access
-		app.cfg.RefreshToken = refresh
-		app.cfg.Save()
+	if cfg.AccessToken == "" && cfg.RefreshToken == "" && cfg.Senha == "" {
+		a.screen = screenLogin
+		return a
 	}
-
-	if cfg.AccessToken != "" && cfg.RefreshToken != "" {
-		app.client.AccessToken = cfg.AccessToken
-		app.client.RefreshToken = cfg.RefreshToken
-		app.screen = screenLoading
-		app.loadMsg = "Carregando seus dados..."
+	a.snap = a.svc.FromCache()
+	if a.snap.Empty() {
+		a.screen = screenSplash
 	} else {
-		app.screen = screenLogin
+		a.screen = screenMain
 	}
-
-	return app
+	a.refreshing = a.screen == screenSplash || a.svc.NeedsRefresh()
+	return a
 }
 
 func (a *App) Init() tea.Cmd {
-	cmds := []tea.Cmd{textinput.Blink, a.spinner.Tick}
-	if a.screen == screenLoading {
-		cmds = append(cmds, a.loadData(false))
+	cmds := []tea.Cmd{textinput.Blink, a.spinner.Tick, tick()}
+	if a.refreshing {
+		cmds = append(cmds, a.refreshCmd(false))
 	}
 	return tea.Batch(cmds...)
 }
 
+func tick() tea.Cmd {
+	return tea.Tick(time.Minute, func(t time.Time) tea.Msg { return tickMsg(t) })
+}
+
+func (a *App) refreshCmd(force bool) tea.Cmd {
+	svc := a.svc
+	return func() tea.Msg {
+		snap, err := svc.Refresh(force)
+		return refreshMsg{snap, err}
+	}
+}
+
+// ── Update ────────────────────────────────────────────────────────────────────
+
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
-
 	case tea.WindowSizeMsg:
-		a.width = msg.Width
-		a.height = msg.Height
-		if a.viewReady {
-			a.viewport.Width = a.width - 4
-			a.viewport.Height = a.height - 5
-		}
-		a.refreshViewport()
-
-	case tea.KeyMsg:
-		switch msg.String() {
-		case "ctrl+c":
-			return a, tea.Quit
-		case "q":
-			switch a.screen {
-			case screenMenu:
-				return a, tea.Quit
-			case screenLogin, screenLoading:
-				// do nothing
-			default:
-				a.screen = screenMenu
-				a.refreshViewport()
-				return a, nil
-			}
-		case "esc":
-			switch a.screen {
-			case screenLogin, screenLoading:
-				// do nothing
-			default:
-				a.screen = screenMenu
-				a.refreshViewport()
-				return a, nil
-			}
-		}
+		a.width, a.height = msg.Width, msg.Height
+		a.layout()
+		return a, nil
 
 	case spinner.TickMsg:
 		var cmd tea.Cmd
 		a.spinner, cmd = a.spinner.Update(msg)
 		return a, cmd
 
+	case tickMsg:
+		// atualiza o "há X min" e renova sozinho o que venceu, sem incomodar
+		cmds := []tea.Cmd{tick()}
+		if a.screen == screenMain && !a.refreshing && a.svc.NeedsRefresh() {
+			a.refreshing = true
+			cmds = append(cmds, a.refreshCmd(false))
+		}
+		return a, tea.Batch(cmds...)
+
+	case refreshMsg:
+		return a.onRefresh(msg)
+
 	case loginSuccessMsg:
-		a.cfg.AccessToken = msg.access
-		a.cfg.RefreshToken = msg.refresh
+		a.cfg.AccessToken, a.cfg.RefreshToken = msg.access, msg.refresh
+		a.cfg.Matricula = a.login.Matricula()
+		a.cfg.Senha = ""
 		if a.login.LembrarSenha() {
 			a.cfg.Senha = a.login.Password()
-		} else {
-			a.cfg.Senha = ""
 		}
-		a.cfg.Matricula = a.login.Matricula()
 		a.cfg.Save()
-		a.client.AccessToken = msg.access
-		a.client.RefreshToken = msg.refresh
-		a.screen = screenLoading
-		a.loadMsg = "Buscando seus dados no SUAP..."
-		cache.Invalidate()
-		return a, a.loadData(false)
+		a.svc = data.New(a.cfg)
+		a.snap = a.svc.FromCache()
+		a.screen = screenSplash
+		a.refreshing = true
+		return a, a.refreshCmd(false)
 
 	case loginErrMsg:
 		a.login.loading = false
@@ -201,157 +173,409 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.screen = screenLogin
 		return a, nil
 
-	case dataLoadedMsg:
-		a.academic = msg.academic
-		a.diaries = msg.diaries
-		a.completion = msg.completion
-		a.messages = msg.messages
-		a.semestre = msg.semestre
-		a.buildMenu()
-		a.screen = screenMenu
-		return a, nil
-
-	case reloginSuccessMsg:
-		a.loadMsg = "Carregando seus dados..."
-		return a, a.loadData(false)
-
-	case dataErrMsg:
-		if msg.sessionExpired {
-			// Auto-relogin silencioso se senha estiver salva
-			if a.cfg.Senha != "" && a.cfg.Matricula != "" {
-				a.loadMsg = "Renovando sessao..."
-				return a, a.doSilentRelogin()
-			}
-			a.cfg.AccessToken = ""
-			a.cfg.RefreshToken = ""
-			a.cfg.Save()
-			// Se há cache, mostra tela intermediária; caso contrário vai direto ao login
-			if _, hasCache := cache.Load(); hasCache {
-				a.sessionExpiredLembrar = true
-				a.screen = screenSessionExpired
-			} else {
-				a.login = newLoginModel()
-				a.login.err = "Sessao expirada. Faca login novamente."
-				a.screen = screenLogin
-			}
-		} else {
-			a.buildMenu()
-			a.errMsg = msg.err
-			a.screen = screenMenu
+	case tea.KeyMsg:
+		if msg.String() == "ctrl+c" {
+			return a, tea.Quit
 		}
-		return a, nil
 	}
 
 	switch a.screen {
 	case screenLogin:
 		return a.updateLogin(msg)
-	case screenSessionExpired:
-		return a.updateSessionExpired(msg)
-	case screenMenu:
-		return a.updateMenu(msg)
-	case screenToday, screenWeek, screenAbsences, screenGrades, screenProfile, screenNotifications:
-		return a.updateContent(msg)
+	case screenExpired:
+		return a.updateExpired(msg)
+	case screenMain:
+		return a.updateMain(msg)
 	}
-
+	if k, ok := msg.(tea.KeyMsg); ok && (k.String() == "q" || k.String() == "esc") && a.screen == screenSplash {
+		return a, tea.Quit
+	}
 	return a, nil
 }
 
-// ── Login Update ──────────────────────────────────────────────────────────────
-
-func (a *App) updateLogin(msg tea.Msg) (tea.Model, tea.Cmd) {
-	var cmd tea.Cmd
-
-	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		switch msg.String() {
-		case "enter":
-			if a.login.focused == 2 {
-				if !a.login.IsReady() {
-					a.login.err = "Preencha matricula e senha"
-					a.login.focused = 0
-					a.login.inputs[0].Focus()
-					return a, textinput.Blink
-				}
-				a.login.loading = true
-				a.screen = screenLoading
-				a.loadMsg = "Autenticando..."
-				return a, a.doLogin(a.login.Matricula(), a.login.Password())
-			}
-			if a.login.focused == 1 {
-				if !a.login.IsReady() {
-					a.login.err = "Preencha matricula e senha"
-					return a, nil
-				}
-				a.login.focused = 2
-				a.login.inputs[1].Blur()
+func (a *App) onRefresh(msg refreshMsg) (tea.Model, tea.Cmd) {
+	a.refreshing = false
+	if msg.err != nil {
+		if msg.err == api.ErrSessionExpired {
+			if a.snap != nil && !a.snap.Empty() {
+				a.expiredRemember = a.cfg.Senha != ""
+				a.screen = screenExpired
 				return a, nil
 			}
-			a.login.focused = 1
-			a.login.inputs[0].Blur()
-			a.login.inputs[1].Focus()
-			return a, textinput.Blink
+			a.login = newLoginModel()
+			a.login.err = "Sessão expirada. Faça login novamente."
+			a.screen = screenLogin
+			return a, nil
 		}
+		if msg.snap != nil && !msg.snap.Empty() {
+			a.snap = msg.snap
+		}
+		if a.snap == nil || a.snap.Empty() {
+			a.status = "Falha ao carregar: " + msg.err.Error() + " — r para tentar de novo"
+			a.screen = screenMain
+			a.snap = &data.Snapshot{Matricula: a.cfg.Matricula}
+		} else {
+			a.status = msg.err.Error()
+		}
+		a.layout()
+		return a, nil
 	}
+	a.snap = msg.snap
+	a.status = msg.snap.Warning
+	if a.screen == screenSplash {
+		a.screen = screenMain
+	}
+	a.layout()
+	return a, nil
+}
 
+func (a *App) updateLogin(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if k, ok := msg.(tea.KeyMsg); ok && k.String() == "enter" {
+		switch a.login.focused {
+		case 2:
+			if !a.login.IsReady() {
+				a.login.err = "Preencha matrícula e senha"
+				a.login.focused = 0
+				a.login.inputs[0].Focus()
+				return a, textinput.Blink
+			}
+			a.login.loading = true
+			a.screen = screenSplash
+			a.refreshing = true
+			return a, a.doLogin(a.login.Matricula(), a.login.Password())
+		case 1:
+			if !a.login.IsReady() {
+				a.login.err = "Preencha matrícula e senha"
+				return a, nil
+			}
+			a.login.focused = 2
+			a.login.inputs[1].Blur()
+			return a, nil
+		}
+		a.login.focused = 1
+		a.login.inputs[0].Blur()
+		a.login.inputs[1].Focus()
+		return a, textinput.Blink
+	}
+	var cmd tea.Cmd
 	a.login, cmd = a.login.Update(msg)
 	return a, cmd
 }
 
-// ── Menu Update ───────────────────────────────────────────────────────────────
+func (a *App) doLogin(matricula, senha string) tea.Cmd {
+	client := a.svc.Client
+	return func() tea.Msg {
+		tokens, err := client.Login(matricula, senha)
+		if err != nil {
+			return loginErrMsg{err: err.Error()}
+		}
+		return loginSuccessMsg{access: tokens.Access, refresh: tokens.Refresh}
+	}
+}
 
-func (a *App) updateMenu(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		switch msg.String() {
-		case "up", "k":
-			if a.menuCursor > 0 {
-				a.menuCursor--
-			}
-		case "down", "j":
-			if a.menuCursor < len(a.menuItems)-1 {
-				a.menuCursor++
-			}
-		case "f":
-			a.screen = screenAbsences
-			a.refreshViewport()
-			return a, nil
-		case "n":
-			a.screen = screenNotifications
-			a.refreshViewport()
-			return a, nil
-		case "enter", " ":
-			if len(a.menuItems) == 0 {
-				return a, nil
-			}
-			item := a.menuItems[a.menuCursor]
-			switch item.label {
-			case "Sair":
-				return a, tea.Quit
-			case "Atualizar dados":
-				a.screen = screenLoading
-				a.loadMsg = "Atualizando dados..."
-				cache.Invalidate()
-				return a, a.loadData(false)
-			default:
-				a.screen = item.target
-				a.refreshViewport()
-			}
-		case "r":
-			a.screen = screenLoading
-			a.loadMsg = "Atualizando dados..."
-			cache.Invalidate()
-			return a, a.loadData(false)
+func (a *App) updateExpired(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if k, ok := msg.(tea.KeyMsg); ok {
+		switch k.String() {
+		case " ", "s", "S":
+			a.expiredRemember = !a.expiredRemember
+		case "enter":
+			a.login = newLoginModel()
+			a.login.lembrarSenha = a.expiredRemember
+			a.screen = screenLogin
+		case "c", "esc":
+			a.screen = screenMain
+			a.status = "Sessão expirada — mostrando dados salvos"
+			a.layout()
+		case "q":
+			return a, tea.Quit
 		}
 	}
 	return a, nil
 }
 
-// ── Content Update ────────────────────────────────────────────────────────────
+type agentFinishedMsg struct{ err error }
 
-func (a *App) updateContent(msg tea.Msg) (tea.Model, tea.Cmd) {
+func (a *App) updateMain(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case agentFinishedMsg:
+		if msg.err != nil {
+			a.status = "Erro ao executar agente"
+		} else {
+			a.status = "Sessão com IA finalizada ✓"
+		}
+		a.render(false)
+		return a, nil
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "q", "esc":
+			return a, tea.Quit
+		case "tab", "right", "l":
+			return a.goTab((a.tab + 1) % tabCount), nil
+		case "shift+tab", "left", "h":
+			return a.goTab((a.tab + tabCount - 1) % tabCount), nil
+		case "1", "2", "3", "4", "5", "6", "7", "8", "9":
+			return a.goTab(tab(msg.String()[0] - '1')), nil
+		case "r", "R":
+			if a.refreshing {
+				return a, nil
+			}
+			a.refreshing = true
+			a.status = ""
+			return a, a.refreshCmd(true)
+		case "z":
+			Zueira = !Zueira
+			a.cfg.Serio = !Zueira
+			a.cfg.Save()
+			if Zueira {
+				a.status = ""
+			}
+			a.render(false)
+			return a, nil
+		case "[", "]", "c", "x", "+", "=", "-", "_":
+			if a.tab == tabWeek && len(a.snap.Adjustments) > 0 {
+				return a.shiftKey(msg.String()), nil
+			}
+			if a.tab == tabActivities && (msg.String() == "c" || msg.String() == "x") {
+				acts := activities(a.snap)
+				if a.cursor < len(acts) && acts[a.cursor].task != nil {
+					tool := ai.ToolClaude
+					if msg.String() == "x" {
+						tool = ai.ToolCodex
+					}
+					cmd, _, err := ai.BuildCmd(tool, *acts[a.cursor].task)
+					if err == nil {
+						cmd.Stdin = os.Stdin
+						cmd.Stdout = os.Stdout
+						cmd.Stderr = os.Stderr
+						return a, tea.ExecProcess(cmd, func(err error) tea.Msg {
+							return agentFinishedMsg{err}
+						})
+					}
+				}
+				return a, nil
+			}
+		case "m":
+			if a.tab == tabSkip || a.tab == tabHome {
+				RememberSeen(a.snap, a.roll)
+				a.roll++
+				a.render(false)
+				return a, nil
+			}
+		case "g":
+			a.viewport.GotoTop()
+			return a, nil
+		case "G":
+			a.viewport.GotoBottom()
+			return a, nil
+		case "up", "k":
+			if a.tab == tabActivities && a.moveCursor(-1) {
+				return a, nil
+			}
+		case "down", "j":
+			if a.tab == tabActivities && a.moveCursor(1) {
+				return a, nil
+			}
+		case "o":
+			if a.tab == tabActivities {
+				acts := activities(a.snap)
+				if a.cursor < len(acts) && acts[a.cursor].link != "" {
+					openURL(acts[a.cursor].link)
+					a.status = "Abrindo no navegador…"
+				}
+				return a, nil
+			}
+		case "enter", "a":
+			if a.tab == tabActivities {
+				acts := activities(a.snap)
+				if a.cursor < len(acts) && acts[a.cursor].task != nil {
+					tool := ai.ToolAgy
+					if a.cfg != nil && a.cfg.DefaultAI != "" {
+						tool = ai.Tool(a.cfg.DefaultAI)
+					}
+					cmd, _, err := ai.BuildCmd(tool, *acts[a.cursor].task)
+					if err == nil {
+						cmd.Stdin = os.Stdin
+						cmd.Stdout = os.Stdout
+						cmd.Stderr = os.Stderr
+						return a, tea.ExecProcess(cmd, func(err error) tea.Msg {
+							return agentFinishedMsg{err}
+						})
+					}
+				}
+				return a, nil
+			}
+		}
+	}
 	var cmd tea.Cmd
 	a.viewport, cmd = a.viewport.Update(msg)
 	return a, cmd
+}
+
+// shiftKey trata as teclas da aba Semana sobre as trocas de horário.
+func (a *App) shiftKey(k string) *App {
+	n := len(a.snap.Adjustments)
+	switch k {
+	case "[":
+		a.shiftSel = (a.shiftSel + n - 1) % n
+	case "]":
+		a.shiftSel = (a.shiftSel + 1) % n
+	default:
+		ap := a.snap.Adjustments[a.shiftSel]
+		var dec *api.ShiftDecision
+		switch k {
+		case "c":
+			dec = &api.ShiftDecision{Status: "confirmed", Start: ap.EffStart}
+		case "x":
+			if ap.Status != "ignored" {
+				dec = &api.ShiftDecision{Status: "ignored"}
+			} // desfeito + x = aplicar de novo (decisão removida)
+		case "+", "=", "-", "_":
+			if ap.Status == "ignored" {
+				return a
+			}
+			d := 5
+			if k == "-" || k == "_" {
+				d = -5
+			}
+			dec = &api.ShiftDecision{Status: "confirmed", Start: api.AddMinutes(ap.EffStart, d)}
+		}
+		if err := a.svc.DecideShift(ap.Key(), dec); err != nil {
+			a.status = "Não foi possível salvar: " + err.Error()
+		} else {
+			warn, updated := a.snap.Warning, a.snap.TasksErr
+			a.snap = a.svc.FromCache()
+			a.snap.Warning, a.snap.TasksErr = warn, updated
+		}
+	}
+	a.render(false)
+	return a
+}
+
+func (a *App) goTab(t tab) *App {
+	a.tab = t
+	a.status = ""
+	a.render(true)
+	return a
+}
+
+func (a *App) moveCursor(d int) bool {
+	n := len(activities(a.snap))
+	if n == 0 {
+		return false
+	}
+	a.cursor = (a.cursor + d + n) % n
+	a.render(false)
+	return true
+}
+
+func openURL(u string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", u)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+	default:
+		cmd = exec.Command("xdg-open", u)
+	}
+	_ = cmd.Start()
+}
+
+// ── Layout e conteúdo ─────────────────────────────────────────────────────────
+
+func (a *App) contentWidth() int {
+	w := a.width - 4
+	if w > maxContentWidth {
+		w = maxContentWidth
+	}
+	if w < 40 {
+		w = 40
+	}
+	return w
+}
+
+func (a *App) bodyHeight() int {
+	h := a.height - 4 // cabeçalho (2) + rodapé (2)
+	if h < 3 {
+		h = 3
+	}
+	return h
+}
+
+func (a *App) layout() {
+	if a.width == 0 {
+		return
+	}
+	if !a.ready {
+		a.viewport = viewport.New(a.width, a.bodyHeight())
+		a.ready = true
+	}
+	a.viewport.Width = a.width
+	a.viewport.Height = a.bodyHeight()
+	a.render(false)
+}
+
+// render monta o conteúdo da aba atual dentro do viewport.
+func (a *App) render(toTop bool) {
+	if !a.ready || a.snap == nil {
+		return
+	}
+	w := a.contentWidth()
+	var body string
+	cursorLine := -1
+	switch a.tab {
+	case tabHome:
+		body = ViewHome(a.snap, w)
+	case tabToday:
+		body = ViewToday(a.snap, w)
+	case tabWeek:
+		body = ViewWeek(a.snap, w)
+	case tabAbsences:
+		body = ViewAbsences(a.snap, w)
+	case tabGrades:
+		body = ViewGrades(a.snap, w)
+	case tabActivities:
+		n := len(activities(a.snap))
+		if a.cursor >= n {
+			a.cursor = 0
+		}
+		body, cursorLine = ViewActivities(a.snap, w, a.cursor)
+	case tabProfile:
+		body = ViewProfile(a.snap, w)
+	case tabMessages:
+		body = ViewMessages(a.snap, w)
+	case tabSkip:
+		body = ViewCanSkip(a.snap, w, a.roll)
+	}
+	if a.tab == tabWeek {
+		if a.shiftSel >= len(a.snap.Adjustments) {
+			a.shiftSel = 0
+		}
+		sel := -1
+		if len(a.snap.Adjustments) > 0 {
+			sel = a.shiftSel
+		}
+		body = ViewWeekSel(a.snap, w, sel, false)
+	}
+	margin := (a.width - w) / 2
+	if margin < 0 {
+		margin = 0
+	}
+	off := a.viewport.YOffset
+	a.viewport.SetContent(lipgloss.NewStyle().MarginLeft(margin).MarginTop(1).Render(clamp(body, w)))
+	if toTop {
+		a.viewport.GotoTop()
+	} else {
+		a.viewport.SetYOffset(off)
+	}
+	if cursorLine >= 0 {
+		line := cursorLine + 1 // margem superior
+		if line < a.viewport.YOffset+1 {
+			a.viewport.SetYOffset(max(0, line-2))
+		} else if line >= a.viewport.YOffset+a.viewport.Height-3 {
+			a.viewport.SetYOffset(line - a.viewport.Height + 4)
+		}
+	}
 }
 
 // ── View ──────────────────────────────────────────────────────────────────────
@@ -363,608 +587,133 @@ func (a *App) View() string {
 	switch a.screen {
 	case screenLogin:
 		return a.login.View(a.width, a.height)
-	case screenLoading:
-		return a.viewLoading()
-	case screenSessionExpired:
-		return a.viewSessionExpired()
-	case screenMenu:
-		return a.viewMenu()
-	default:
-		return a.viewContent()
+	case screenSplash:
+		return a.viewSplash()
+	case screenExpired:
+		return a.viewExpired()
 	}
+	return a.viewMain()
 }
 
-// ── Session Expired ───────────────────────────────────────────────────────────
-
-func (a *App) updateSessionExpired(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		switch msg.String() {
-		case " ", "s", "S":
-			a.sessionExpiredLembrar = !a.sessionExpiredLembrar
-		case "enter":
-			// Vai para tela de login carregando o toggle salvo
-			login := newLoginModel()
-			login.lembrarSenha = a.sessionExpiredLembrar
-			a.login = login
-			a.screen = screenLogin
-		case "c", "esc":
-			// Continua com dados do cache — tenta carregar do cache
-			if c, ok := cache.Load(); ok {
-				a.academic = c.Academic
-				a.diaries = c.Diaries
-				a.completion = c.Completion
-				a.messages = c.Messages
-				a.semestre = c.Semestre
-				a.buildMenu()
-				a.screen = screenMenu
-			} else {
-				a.login = newLoginModel()
-				a.screen = screenLogin
-			}
-		}
+func (a *App) viewSplash() string {
+	msg := "Carregando seus dados…"
+	if a.login.loading {
+		msg = "Autenticando…"
 	}
-	return a, nil
+	content := lipgloss.JoinVertical(lipgloss.Center, logo(), sDim.Render("CLI do SUAP · IFRN"), "", "", a.spinner.View()+" "+sDim.Render(msg))
+	return lipgloss.Place(a.width, a.height, lipgloss.Center, lipgloss.Center, content)
 }
 
-func (a *App) viewSessionExpired() string {
-	logo := lipgloss.NewStyle().Foreground(purple).Bold(true).Render(
-		"  ____  _   _ ____   _    ____ ___\n" +
-			" / ___|| | | |  _ \\ / \\  / ___/ _ \\\n" +
-			" \\___ \\| | | | |_) / _ \\| |  | | | |\n" +
-			"  ___) | |_| |  __/ ___ \\ |__| |_| |\n" +
-			" |____/ \\___/|_| /_/   \\_\\____\\___/",
-	)
-
-	title := lipgloss.NewStyle().Foreground(yellow).Bold(true).Render("  Sessao Expirada")
-	msg := MutedStyle.Render("  Para sincronizar novos dados, faca login novamente.\n  Voce pode continuar visualizando os dados em cache.")
-
-	// Toggle lembrar de mim
+func (a *App) viewExpired() string {
 	check := "[ ]"
-	if a.sessionExpiredLembrar {
+	if a.expiredRemember {
 		check = "[x]"
 	}
-	toggleLine := MutedStyle.Render("  Lembrar senha? ") +
-		lipgloss.NewStyle().Foreground(cyan).Bold(true).Render(check) +
-		MutedStyle.Render("  espaco para alternar")
-
-	// Botão principal
-	btnLogin := lipgloss.NewStyle().
-		Foreground(white).
-		Background(purple).
-		Bold(true).
-		Padding(0, 3).
-		Render("  Entrar com SUAP  →")
-
-	// Opção de continuar com cache
-	btnCache := MutedStyle.Render("  c  Continuar com dados em cache")
-
-	help := MutedStyle.Render("  enter login  ·  c continuar com cache  ·  ctrl+c sair")
-
-	box := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(yellow).
-		Padding(1, 2).
-		Width(50).
-		Render(lipgloss.JoinVertical(lipgloss.Left,
-			title,
-			"",
-			msg,
-			"",
-			toggleLine,
-			"",
-			"  "+btnLogin,
-			"",
-			btnCache,
-			"",
-			help,
-		))
-
-	content := lipgloss.JoinVertical(lipgloss.Center, logo, "", box)
-	return lipgloss.Place(a.width, a.height, lipgloss.Center, lipgloss.Center, content)
-}
-
-// ── Loading ───────────────────────────────────────────────────────────────────
-
-func (a *App) viewLoading() string {
-	logo := lipgloss.NewStyle().Foreground(purple).Bold(true).Render(
-		"  ____  _   _ ____   _    ____ ___\n" +
-			" / ___|| | | |  _ \\ / \\  / ___/ _ \\\n" +
-			" \\___ \\| | | | |_) / _ \\| |  | | | |\n" +
-			"  ___) | |_| |  __/ ___ \\ |__| |_| |\n" +
-			" |____/ \\___/|_| /_/   \\_\\____\\___/",
+	inner := lipgloss.JoinVertical(lipgloss.Left,
+		sWarn.Render("Sessão expirada"),
+		"",
+		sDim.Render("Entre de novo para sincronizar. Você ainda pode"),
+		sDim.Render("ver os dados salvos neste computador."),
+		"",
+		sDim.Render("Lembrar senha ")+sCyan.Bold(true).Render(check)+sFaint.Render("  espaço alterna"),
+		"",
+		pill("enter  Entrar com SUAP", ToneInfo),
+		"",
+		sDim.Render("c  continuar com dados salvos  ·  q sair"),
 	)
-	sub := lipgloss.NewStyle().Foreground(violet).Render("         CLI do SUAP · IFRN")
-	loading := a.spinner.View() + "  " + lipgloss.NewStyle().Foreground(muted).Render(a.loadMsg)
-
-	content := lipgloss.JoinVertical(lipgloss.Center, logo, sub, "", "", loading)
-	return lipgloss.Place(a.width, a.height, lipgloss.Center, lipgloss.Center, content)
+	box := card(inner, 54, ToneWarn)
+	return lipgloss.Place(a.width, a.height, lipgloss.Center, lipgloss.Center, lipgloss.JoinVertical(lipgloss.Center, logo(), "", box))
 }
 
-// ── Menu ──────────────────────────────────────────────────────────────────────
-
-func (a *App) viewMenu() string {
-	// ── Header bar ──
-	semStr := ""
-	if a.semestre != "" {
-		semStr = " · " + a.semestre
-	}
-
-	courseStr := ""
-	if a.academic != nil {
-		short := a.academic.CursoNome()
-		if len(short) > 30 {
-			short = short[:28] + "…"
+func (a *App) header() string {
+	brand := lipgloss.NewStyle().Foreground(cText).Background(cBrand).Bold(true).Padding(0, 1).Render("SUPACO")
+	badges := map[tab]string{}
+	if a.snap != nil {
+		if b, w := riskCounts(a.snap.Diaries); b+w > 0 {
+			badges[tabAbsences] = fmt.Sprint(b + w)
 		}
-		courseStr = short
+		if a.snap.Messages != nil && a.snap.Messages.Count > 0 {
+			badges[tabMessages] = fmt.Sprint(a.snap.Messages.Count)
+		}
+		if n := urgentActivities(a.snap); n > 0 {
+			badges[tabActivities] = fmt.Sprint(n)
+		}
 	}
+	// versão completa; se não couber, só a aba ativa fica com nome
+	build := func(compact bool) string {
+		var parts []string
+		for i := tab(0); i < tabCount; i++ {
+			label := tabNames[i]
+			if compact && i != a.tab {
+				label = fmt.Sprint(int(i) + 1)
+			} else if !compact {
+				label = fmt.Sprintf("%d %s", int(i)+1, label)
+			}
+			if b := badges[i]; b != "" {
+				label += " " + fg(cWarn).Bold(true).Render(b)
+			}
+			if i == a.tab {
+				parts = append(parts, lipgloss.NewStyle().Foreground(cText).Bold(true).Underline(true).Render(label))
+			} else {
+				parts = append(parts, sDim.Render(label))
+			}
+		}
+		return strings.Join(parts, "   ")
+	}
+	tabs := build(false)
+	if lipgloss.Width(brand)+2+lipgloss.Width(tabs) > a.width {
+		tabs = build(true)
+	}
+	line := brand + "  " + tabs
+	rule := fg(cLine).Render(strings.Repeat("─", a.width))
+	return line + "\n" + rule
+}
 
-	matStr := a.cfg.Matricula
+// urgentActivities conta o que vence em até 2 dias (ou já atrasou).
+func urgentActivities(s *data.Snapshot) int {
+	n := 0
+	limit := time.Now().Add(48 * time.Hour)
+	for _, ac := range activities(s) {
+		if ac.kind == kindTask && !ac.due.IsZero() && ac.due.Before(limit) {
+			n++
+		}
+	}
+	return n
+}
 
-	headerLeft := lipgloss.NewStyle().
-		Foreground(white).Background(purple).Bold(true).
-		Padding(0, 1).
-		Render("SUPACO" + semStr)
+func (a *App) footer() string {
+	hints := "←→ abas · ↑↓ rolar · r atualizar · z zueira · q sair"
+	switch a.tab {
+	case tabActivities:
+		hints = "←→ abas · ↑↓ sel · enter resolver (agy) · c claude · x codex · o navegador · q sair"
+	case tabWeek:
+		if a.snap != nil && len(a.snap.Adjustments) > 0 {
+			hints = "←→ abas · [ ] escolher ajuste · c está certo · +/− hora · x desfazer · q sair"
+		}
+	case tabSkip:
+		hints = "←→ abas · ↑↓ rolar · m outra frase · z zueira on/off · r atualizar · q sair"
+	}
+	left := sFaint.Render(hints)
 
-	headerRight := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#DDD6FE")).Background(purple).
-		Padding(0, 1).
-		Render(matStr)
-
-	headerMid := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#C4B5FD")).Background(purple).
-		Render(courseStr)
-
-	lw := lipgloss.Width(headerLeft)
-	rw := lipgloss.Width(headerRight)
-	mw := lipgloss.Width(headerMid)
-	gap := a.width - lw - rw - mw - 2
+	var right string
+	switch {
+	case a.refreshing:
+		right = a.spinner.View() + " " + sDim.Render("atualizando…")
+	case a.status != "":
+		right = sWarn.Render("⚠ " + truncate(a.status, a.width/2))
+	case a.snap != nil && !a.snap.UpdatedAt.IsZero():
+		right = sFaint.Render("● " + "atualizado " + ago(a.snap.UpdatedAt))
+	}
+	gap := a.width - lipgloss.Width(left) - lipgloss.Width(right) - 2
 	if gap < 1 {
-		gap = 1
+		right, gap = "", 1
 	}
-
-	header := lipgloss.NewStyle().Background(purple).Width(a.width).Render(
-		headerLeft + strings.Repeat(" ", gap/2) + headerMid + strings.Repeat(" ", gap-gap/2) + headerRight,
-	)
-
-	// ── Sidebar ──
-	sideW := 32
-
-	sideTitle := lipgloss.NewStyle().
-		Foreground(white).Bold(true).
-		Render(" SUPACO")
-	sideSub := MutedStyle.Render(" CLI do SUAP · IFRN")
-	sideSep := SepStyle.Render(" " + strings.Repeat("─", sideW-2))
-
-	var menuLines []string
-	for i, item := range a.menuItems {
-		icon := "○ "
-		label := item.label
-		badge := ""
-		if item.badge != "" {
-			badge = " " + BadgeYellowStyle.Render(" "+item.badge+" ")
-		}
-		// Cor do badge de frequência
-		if item.target == screenAbsences && item.badge != "" {
-			critical, _ := countAbsenceAlerts(a.diaries)
-			if critical > 0 {
-				badge = " " + BadgeRedStyle.Render(" "+item.badge+" ")
-			}
-		}
-		if i == a.menuCursor {
-			line := MenuItemSelectedStyle.Width(sideW).Render("● " + label + badge)
-			menuLines = append(menuLines, line)
-		} else {
-			line := MenuItemStyle.Width(sideW).Render(icon+label+badge)
-			menuLines = append(menuLines, line)
-		}
-	}
-
-	sideHelp := "\n" + lipgloss.NewStyle().Foreground(gray).Padding(0, 1).Render(
-		"↑↓ navegar  enter selecionar\n f faltas  n msgs  r atualizar\n q sair",
-	)
-
-	sidebar := lipgloss.NewStyle().Width(sideW).Render(
-		lipgloss.JoinVertical(lipgloss.Left,
-			"",
-			sideTitle,
-			sideSub,
-			"",
-			sideSep,
-			"",
-			lipgloss.JoinVertical(lipgloss.Left, menuLines...),
-			sideHelp,
-		),
-	)
-
-	// ── Status panel ──
-	mainW := a.width - sideW - 3
-	statusPanel := lipgloss.NewStyle().Width(mainW).Padding(0, 2).Render(
-		lipgloss.JoinVertical(lipgloss.Left, a.buildStatusPanel(mainW)...),
-	)
-
-	body := lipgloss.JoinHorizontal(lipgloss.Top,
-		sidebar,
-		SepStyle.Render(" │"),
-		statusPanel,
-	)
-
-	return lipgloss.JoinVertical(lipgloss.Left, header, body)
+	rule := fg(cLine).Render(strings.Repeat("─", a.width))
+	return rule + "\n " + left + strings.Repeat(" ", gap) + right
 }
 
-func countAbsenceAlerts(diaries []api.Diary) (critical, atRisk int) {
-	for _, d := range diaries {
-		maxF := d.MaxFaltas()
-		restante := d.PodeEFaltar()
-		switch {
-		case maxF == 0:
-			// semestre iniciando, ignora
-		case restante <= 0:
-			critical++
-		case restante <= int(float64(maxF)*0.3):
-			atRisk++
-		}
-	}
-	return
+func (a *App) viewMain() string {
+	return lipgloss.JoinVertical(lipgloss.Left, a.header(), a.viewport.View(), a.footer())
 }
 
-func (a *App) buildStatusPanel(w int) []string {
-	var lines []string
-
-	// ── Alertas de frequência (topo, só se houver) ──
-	critical, atRisk := countAbsenceAlerts(a.diaries)
-	if critical > 0 || atRisk > 0 {
-		lines = append(lines, "")
-		lines = append(lines, SubtitleStyle.Render("Alertas de Frequencia"))
-		for _, d := range a.diaries {
-			maxF := d.MaxFaltas()
-			restante := d.PodeEFaltar()
-			nome := d.Nome()
-			if len(nome) > 30 {
-				nome = nome[:28] + "…"
-			}
-			switch {
-			case maxF == 0:
-				// ignora
-			case restante <= 0:
-				lines = append(lines, "  "+BadgeRedStyle.Render(" REPROVADO ")+"  "+DangerStyle.Render(nome))
-			case restante <= int(float64(maxF)*0.3):
-				lines = append(lines, "  "+BadgeYellowStyle.Render(fmt.Sprintf(" %dx rest. ", restante))+"  "+WarningStyle.Render(nome))
-			}
-		}
-		lines = append(lines, "")
-		lines = append(lines, SepStyle.Render(strings.Repeat("─", w-6)))
-	}
-
-	// ── Hoje ──
-	lines = append(lines, "")
-	lines = append(lines, SubtitleStyle.Render("Hoje")+"  "+MutedStyle.Render(todayStr()))
-
-	todayIdx := todayWeekdayIdx()
-	type classEntry struct {
-		start string
-		end   string
-		nome  string
-	}
-	var todayClasses []classEntry
-	for _, d := range a.diaries {
-		for dia, b := range d.DayBlocks() {
-			if ptWeekdays[dia] == todayIdx {
-				todayClasses = append(todayClasses, classEntry{b.Start, b.End, d.Nome()})
-			}
-		}
-	}
-	// ordenar por horário
-	for i := 1; i < len(todayClasses); i++ {
-		for j := i; j > 0 && todayClasses[j].start < todayClasses[j-1].start; j-- {
-			todayClasses[j], todayClasses[j-1] = todayClasses[j-1], todayClasses[j]
-		}
-	}
-
-	if len(todayClasses) == 0 {
-		lines = append(lines, "  "+SuccessStyle.Render("Sem aulas hoje!"))
-	} else {
-		for _, c := range todayClasses {
-			timeStr := lipgloss.NewStyle().Foreground(cyan).Bold(true).Width(14).Render(c.start + "–" + c.end)
-			nome := c.nome
-			if len(nome) > w-20 {
-				nome = nome[:w-22] + "…"
-			}
-			lines = append(lines, "  "+timeStr+"  "+BoldStyle.Render(nome))
-		}
-	}
-
-	// ── Frequência (separador) ──
-	if critical == 0 && atRisk == 0 && len(a.diaries) > 0 {
-		lines = append(lines, "")
-		lines = append(lines, "  "+BadgeGreenStyle.Render(" Frequencia ok em tudo! "))
-	}
-
-	// ── IRA + dados do aluno ──
-	if a.academic != nil {
-		lines = append(lines, "")
-		lines = append(lines, SepStyle.Render(strings.Repeat("─", w-6)))
-		lines = append(lines, "")
-		ira := a.academic.IRAFloat()
-		iraColor := green
-		if ira < 6 {
-			iraColor = red
-		} else if ira < 8 {
-			iraColor = yellow
-		}
-		iraStr := lipgloss.NewStyle().Foreground(iraColor).Bold(true).Render(fmt.Sprintf("IRA %.2f", ira))
-		situStr := MutedStyle.Render("  ·  " + a.academic.Situacao + "  ·  " + a.academic.Ingresso)
-		lines = append(lines, "  "+iraStr+situStr)
-	}
-
-	// ── Mensagens ──
-	if a.messages != nil && a.messages.Count > 0 {
-		lines = append(lines, "  "+BadgeYellowStyle.Render(fmt.Sprintf(" %d mensagem(ns) nao lida(s) ", a.messages.Count)))
-	}
-
-	// ── Erro ──
-	if a.errMsg != "" {
-		lines = append(lines, "")
-		lines = append(lines, DangerStyle.Render("  Aviso: "+a.errMsg))
-	}
-
-	return lines
-}
-
-// ── Content view ──────────────────────────────────────────────────────────────
-
-func (a *App) viewContent() string {
-	if !a.viewReady {
-		a.viewport = viewport.New(a.width-4, a.height-5)
-		a.viewport.Style = lipgloss.NewStyle().Padding(0, 1)
-		a.viewReady = true
-		a.refreshViewport()
-	}
-
-	header := a.buildContentHeader()
-	help := HelpStyle.Render(" ↑↓ rolar  ·  esc/q voltar  ·  ctrl+c sair")
-
-	return lipgloss.JoinVertical(lipgloss.Left, header, a.viewport.View(), help)
-}
-
-func (a *App) buildContentHeader() string {
-	names := map[screen]string{
-		screenToday:         " Aulas de Hoje",
-		screenWeek:          " Grade da Semana",
-		screenAbsences:      " Frequencia e Faltas",
-		screenGrades:        " Notas",
-		screenProfile:       " Meu Perfil",
-		screenNotifications: " Notificacoes",
-	}
-	screenName := names[a.screen]
-	title := lipgloss.NewStyle().Foreground(white).Bold(true).Background(purple).Padding(0, 2).Render("SUPACO" + screenName)
-	back := lipgloss.NewStyle().Foreground(lipgloss.Color("#DDD6FE")).Background(purple).Render("esc voltar ")
-
-	gap := a.width - lipgloss.Width(title) - lipgloss.Width(back)
-	if gap < 0 {
-		gap = 0
-	}
-	return lipgloss.NewStyle().Background(purple).Width(a.width).Render(
-		title + strings.Repeat(" ", gap) + back,
-	)
-}
-
-func (a *App) refreshViewport() {
-	if !a.viewReady {
-		return
-	}
-	a.viewport.Width = a.width - 4
-	a.viewport.Height = a.height - 5
-
-	var content string
-	switch a.screen {
-	case screenToday:
-		content = RenderToday(a.diaries, a.width)
-	case screenWeek:
-		content = RenderWeek(a.diaries, a.width)
-	case screenAbsences:
-		content = RenderAbsences(a.diaries, a.width)
-	case screenGrades:
-		content = RenderGrades(a.diaries, a.academic, a.width)
-	case screenProfile:
-		content = RenderProfile(a.academic, a.completion, a.cfg.Matricula, a.width)
-	case screenNotifications:
-		content = RenderNotifications(a.messages, a.width)
-	}
-
-	a.viewport.SetContent(content)
-	a.viewport.GotoTop()
-}
-
-func (a *App) buildMenu() {
-	critical, atRisk := countAbsenceAlerts(a.diaries)
-	var absenceBadge string
-	if critical > 0 {
-		absenceBadge = fmt.Sprintf("%d reprov.", critical)
-	} else if atRisk > 0 {
-		absenceBadge = fmt.Sprintf("%d risco", atRisk)
-	}
-
-	msgsBadge := ""
-	if a.messages != nil && a.messages.Count > 0 {
-		msgsBadge = fmt.Sprintf("%d", a.messages.Count)
-	}
-
-	a.menuItems = []menuItem{
-		{"▸", "Aulas de Hoje", screenToday, ""},
-		{"▸", "Grade da Semana", screenWeek, ""},
-		{"▸", "Frequencia e Faltas", screenAbsences, absenceBadge},
-		{"▸", "Notas do Semestre", screenGrades, ""},
-		{"▸", "Meu Perfil", screenProfile, ""},
-		{"▸", "Notificacoes", screenNotifications, msgsBadge},
-		{"↺", "Atualizar dados", 0, ""},
-		{"⏎", "Sair", 0, ""},
-	}
-}
-
-// ── Commands ──────────────────────────────────────────────────────────────────
-
-func (a *App) doLogin(matricula, senha string) tea.Cmd {
-	a.cfg.Matricula = matricula
-	return func() tea.Msg {
-		tokens, err := a.client.Login(matricula, senha)
-		if err != nil {
-			return loginErrMsg{err: err.Error()}
-		}
-		return loginSuccessMsg{access: tokens.Access, refresh: tokens.Refresh}
-	}
-}
-
-func (a *App) doSilentRelogin() tea.Cmd {
-	return func() tea.Msg {
-		tokens, err := a.client.Login(a.cfg.Matricula, a.cfg.Senha)
-		if err != nil {
-			// relogin falhou — limpa e vai para login
-			return dataErrMsg{err: err.Error(), sessionExpired: true}
-		}
-		a.cfg.AccessToken = tokens.Access
-		a.cfg.RefreshToken = tokens.Refresh
-		a.cfg.Save()
-		a.client.AccessToken = tokens.Access
-		a.client.RefreshToken = tokens.Refresh
-		return reloginSuccessMsg{}
-	}
-}
-
-func (a *App) loadData(forceRefresh bool) tea.Cmd {
-	return func() tea.Msg {
-		// Tenta usar cache (exceto se forceRefresh)
-		if !forceRefresh {
-			if c, ok := cache.Load(); ok {
-				return dataLoadedMsg{
-					academic:   c.Academic,
-					diaries:    c.Diaries,
-					completion: c.Completion,
-					messages:   c.Messages,
-					semestre:   c.Semestre,
-				}
-			}
-		}
-
-		// Fase 1: chamadas paralelas independentes
-		type phase1Result struct {
-			academic   *api.AcademicData
-			periods    []api.Period
-			completion *api.CompletionReqs
-			messages   *api.MessagesResponse
-			err        error
-		}
-
-		var (
-			wg  sync.WaitGroup
-			mu  sync.Mutex
-			r1  phase1Result
-		)
-
-		wg.Add(4)
-
-		go func() {
-			defer wg.Done()
-			academic, err := a.client.GetAcademicData()
-			mu.Lock()
-			if err != nil && r1.err == nil {
-				r1.err = err
-			}
-			r1.academic = academic
-			mu.Unlock()
-		}()
-
-		go func() {
-			defer wg.Done()
-			periods, err := a.client.GetPeriods()
-			mu.Lock()
-			if err != nil && r1.err == nil {
-				r1.err = err
-			}
-			r1.periods = periods
-			mu.Unlock()
-		}()
-
-		go func() {
-			defer wg.Done()
-			completion, _ := a.client.GetCompletionReqs()
-			mu.Lock()
-			r1.completion = completion
-			mu.Unlock()
-		}()
-
-		go func() {
-			defer wg.Done()
-			messages, _ := a.client.GetUnreadMessages()
-			mu.Lock()
-			r1.messages = messages
-			mu.Unlock()
-		}()
-
-		wg.Wait()
-
-		if r1.err != nil {
-			if r1.err.Error() == "sessao expirada, faca login novamente" {
-				return dataErrMsg{err: r1.err.Error(), sessionExpired: true}
-			}
-			return dataErrMsg{err: "Falha ao carregar dados: " + r1.err.Error()}
-		}
-
-		semestre := api.LatestSemester(r1.periods)
-		latest := api.LatestPeriod(r1.periods)
-
-		// Fase 2: diários + boletim (dependem dos períodos)
-		var diaries []api.Diary
-		if semestre != "" && latest != nil {
-			var wg2 sync.WaitGroup
-			var diariesResult []api.Diary
-			var boletimResult []api.BoletimEntry
-			wg2.Add(2)
-
-			go func() {
-				defer wg2.Done()
-				d, _ := a.client.GetDiaries(semestre)
-				mu.Lock()
-				diariesResult = d
-				mu.Unlock()
-			}()
-
-			go func() {
-				defer wg2.Done()
-				b, _ := a.client.GetBoletim(latest.AnoLetivo, latest.PeriodoLetivo)
-				mu.Lock()
-				boletimResult = b
-				mu.Unlock()
-			}()
-
-			wg2.Wait()
-			diaries = api.MergeBoletim(diariesResult, boletimResult)
-		} else if semestre != "" {
-			diaries, _ = a.client.GetDiaries(semestre)
-		}
-
-		// Salva cache
-		cache.Save(&cache.Cache{
-			Academic:   r1.academic,
-			Diaries:    diaries,
-			Completion: r1.completion,
-			Messages:   r1.messages,
-			Semestre:   semestre,
-		})
-
-		return dataLoadedMsg{
-			academic:   r1.academic,
-			diaries:    diaries,
-			completion: r1.completion,
-			messages:   r1.messages,
-			semestre:   semestre,
-		}
-	}
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
+var _ = cache.Invalidate

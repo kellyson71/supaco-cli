@@ -1,9 +1,52 @@
 package api
 
 import (
+	"bytes"
+	"encoding/json"
 	"strconv"
 	"strings"
 )
+
+// Num lê números que o SUAP manda ora como número, ora como string com vírgula ("7,5"), ora null.
+type Num struct {
+	V  float64
+	OK bool
+}
+
+func (n *Num) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	*n = Num{}
+	if len(b) == 0 || string(b) == "null" {
+		return nil
+	}
+	s := strings.Trim(string(b), `"`)
+	s = strings.ReplaceAll(strings.TrimSpace(s), ",", ".")
+	if s == "" || s == "-" {
+		return nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return nil // valor inesperado não deve derrubar o boletim inteiro
+	}
+	*n = Num{V: f, OK: true}
+	return nil
+}
+
+func (n Num) MarshalJSON() ([]byte, error) {
+	if !n.OK {
+		return []byte("null"), nil
+	}
+	return json.Marshal(n.V)
+}
+
+// Ptr devolve nil quando não há valor.
+func (n Num) Ptr() *float64 {
+	if !n.OK {
+		return nil
+	}
+	v := n.V
+	return &v
+}
 
 // Auth
 type TokenPair struct {
@@ -95,8 +138,8 @@ type DiaryDisciplina struct {
 }
 
 type Note struct {
-	Etapa int     `json:"etapa"`
-	Nota  float64 `json:"nota"`
+	Etapa int `json:"etapa"`
+	Nota  Num `json:"nota"`
 }
 
 type Media struct {
@@ -111,7 +154,11 @@ type Diary struct {
 	Horarios    []DiaryHorario  `json:"horarios"`
 	Local       *DiaryLocal     `json:"local"`
 	// Boletim é preenchido após merge com /api/ensino/meu-boletim/
-	Boletim     *BoletimEntry   `json:"-"`
+	Boletim *BoletimEntry `json:"boletim,omitempty"`
+	// Parciais são as avaliações de cada etapa (notas lançadas antes de a etapa fechar).
+	Parciais []Partial `json:"parciais,omitempty"`
+	// Moved: trocas de dia detectadas pelas aulas lançadas (não vai para o cache).
+	Moved []Shift `json:"-"`
 }
 
 type PaginatedDiaries struct {
@@ -208,8 +255,8 @@ func (d Diary) NumeroFaltas() int {
 }
 
 func (d Diary) Frequencia() float64 {
-	if d.Boletim != nil {
-		return d.Boletim.PercentualCargaHorariaFrequentada
+	if d.Boletim != nil && d.Boletim.PercentualCargaHorariaFrequentada.OK {
+		return d.Boletim.PercentualCargaHorariaFrequentada.V
 	}
 	return d.Disciplina.Frequencia
 }
@@ -228,12 +275,7 @@ func (d Diary) PodeEFaltar() int {
 
 func (d Diary) Nome() string {
 	if d.Boletim != nil && d.Boletim.Disciplina != "" {
-		// "TEC.0017 - Arquitetura de Computadores" → "Arquitetura de Computadores"
-		parts := strings.SplitN(d.Boletim.Disciplina, " - ", 2)
-		if len(parts) == 2 {
-			return strings.TrimSpace(parts[1])
-		}
-		return d.Boletim.Disciplina
+		return CleanName(d.Boletim.Disciplina)
 	}
 	return d.Disciplina.Descricao
 }
@@ -242,64 +284,111 @@ func (d Diary) Nome() string {
 // Esta é a fonte correta para faltas, frequência e notas reais.
 
 type BoletimNota struct {
-	Nota   *float64 `json:"nota"`
-	Faltas int      `json:"faltas"`
+	Nota   Num `json:"nota"`
+	Faltas int `json:"faltas"`
 }
 
 type BoletimEntry struct {
-	CodigoDiario                    string       `json:"codigo_diario"`
-	Disciplina                      string       `json:"disciplina"`
-	CargaHoraria                    int          `json:"carga_horaria"`
-	CargaHorariaCumprida            int          `json:"carga_horaria_cumprida"`
-	NumeroFaltas                    int          `json:"numero_faltas"`
-	PercentualCargaHorariaFrequentada float64    `json:"percentual_carga_horaria_frequentada"`
-	Situacao                        string       `json:"situacao"`
-	QuantidadeAvaliacoes            int          `json:"quantidade_avaliacoes"`
-	NotaEtapa1                      BoletimNota  `json:"nota_etapa_1"`
-	NotaEtapa2                      BoletimNota  `json:"nota_etapa_2"`
-	NotaEtapa3                      BoletimNota  `json:"nota_etapa_3"`
-	NotaEtapa4                      BoletimNota  `json:"nota_etapa_4"`
-	MediaDisciplina                 *float64     `json:"media_disciplina"`
-	NotaAvaliacaoFinal              BoletimNota  `json:"nota_avaliacao_final"`
-	MediaFinalDisciplina            *float64     `json:"media_final_disciplina"`
+	CodigoDiario                      string      `json:"codigo_diario"`
+	Disciplina                        string      `json:"disciplina"`
+	CargaHoraria                      int         `json:"carga_horaria"`
+	CargaHorariaCumprida              int         `json:"carga_horaria_cumprida"`
+	NumeroFaltas                      int         `json:"numero_faltas"`
+	PercentualCargaHorariaFrequentada Num         `json:"percentual_carga_horaria_frequentada"`
+	Situacao                          string      `json:"situacao"`
+	QuantidadeAvaliacoes              int         `json:"quantidade_avaliacoes"`
+	NotaEtapa1                        BoletimNota `json:"nota_etapa_1"`
+	NotaEtapa2                        BoletimNota `json:"nota_etapa_2"`
+	NotaEtapa3                        BoletimNota `json:"nota_etapa_3"`
+	NotaEtapa4                        BoletimNota `json:"nota_etapa_4"`
+	MediaDisciplina                   Num         `json:"media_disciplina"`
+	NotaAvaliacaoFinal                BoletimNota `json:"nota_avaliacao_final"`
+	MediaFinalDisciplina              Num         `json:"media_final_disciplina"`
 }
 
-type PaginatedBoletim struct {
-	Results []BoletimEntry `json:"results"`
-	Count   int            `json:"count"`
-}
-
-// Notas retorna as etapas com nota lançada
-func (b BoletimEntry) Notas() []struct {
-	Etapa int
-	Nota  float64
-	Faltas int
-} {
-	etapas := []struct {
-		N *float64
-		F int
-		E int
-	}{
-		{b.NotaEtapa1.Nota, b.NotaEtapa1.Faltas, 1},
-		{b.NotaEtapa2.Nota, b.NotaEtapa2.Faltas, 2},
-		{b.NotaEtapa3.Nota, b.NotaEtapa3.Faltas, 3},
-		{b.NotaEtapa4.Nota, b.NotaEtapa4.Faltas, 4},
-	}
-	var out []struct {
-		Etapa  int
-		Nota   float64
-		Faltas int
-	}
-	for _, e := range etapas {
-		if e.N != nil {
-			out = append(out, struct {
-				Etapa  int
-				Nota   float64
-				Faltas int
-			}{e.E, *e.N, e.F})
-		}
+// Etapas devolve as notas das etapas do diário (tamanho = nº de etapas), nil onde não há nota.
+func (b BoletimEntry) Etapas() []*float64 {
+	all := []BoletimNota{b.NotaEtapa1, b.NotaEtapa2, b.NotaEtapa3, b.NotaEtapa4}
+	n := b.Stages()
+	out := make([]*float64, n)
+	for i := 0; i < n; i++ {
+		out[i] = all[i].Nota.Ptr()
 	}
 	return out
+}
+
+// Stages é o número de etapas do diário (1, 2 ou 4; padrão 2).
+func (b BoletimEntry) Stages() int {
+	switch b.QuantidadeAvaliacoes {
+	case 1, 2, 4:
+		return b.QuantidadeAvaliacoes
+	}
+	return 2
+}
+
+// Evaluation é uma avaliação futura marcada no SUAP.
+type Evaluation struct {
+	ID         int    `json:"id"`
+	Tipo       string `json:"tipo"`
+	Sigla      string `json:"sigla"`
+	Descricao  string `json:"descricao"`
+	Data       string `json:"data"` // yyyy-mm-dd
+	NotaMaxima Num    `json:"nota_maxima"`
+	Peso       Num    `json:"peso"`
+	Diario     string `json:"diario"`
+	Etapa      string `json:"etapa"`
+}
+
+// Partial é a nota de uma avaliação dentro de uma etapa ainda aberta.
+type Partial struct {
+	Etapa int      `json:"etapa"`
+	Sigla string   `json:"sigla"`
+	Tipo  string   `json:"tipo"`
+	Data  string   `json:"data,omitempty"`
+	Nota  *float64 `json:"nota"`
+}
+
+type disciplineRaw struct {
+	ID        int    `json:"id"`
+	Sigla     string `json:"sigla"`
+	Descricao string `json:"descricao"`
+}
+
+type stageRaw struct {
+	NumeroEtapa int `json:"numero_etapa"`
+	Avaliacoes  []struct {
+		Tipo  string `json:"tipo"`
+		Sigla string `json:"sigla"`
+		Data  string `json:"data"`
+		Nota  Num    `json:"nota"`
+	} `json:"avaliacoes"`
+}
+
+func findDiscipline(list []disciplineRaw, d Diary) *disciplineRaw {
+	sigla := d.Disciplina.Sigla
+	name := strings.ToLower(d.Nome())
+	for i := range list {
+		if sigla != "" && list[i].Sigla == sigla {
+			return &list[i]
+		}
+	}
+	for i := range list {
+		if strings.ToLower(CleanName(list[i].Descricao)) == name {
+			return &list[i]
+		}
+	}
+	return nil
+}
+
+// CleanName tira o código ("TEC.0017 - ") e o sufixo de curso "(NCT)".
+func CleanName(raw string) string {
+	if i := strings.Index(raw, " - "); i > 0 && i <= 12 && strings.Contains(raw[:i], ".") {
+		raw = raw[i+3:]
+	}
+	if j := strings.LastIndex(raw, " ("); j > 0 && strings.HasSuffix(raw, ")") {
+		raw = raw[:j]
+	}
+	return strings.TrimSpace(raw)
 }
 
 // Completion requirements — from /api/ensino/requisitos-conclusao/
@@ -326,6 +415,34 @@ type Message struct {
 	Assunto   string `json:"assunto"`
 	Data      string `json:"data"`
 	Remetente string `json:"remetente"`
+}
+
+// UnmarshalJSON aceita as duas formas que o SUAP usa: remetente como texto ou como
+// objeto {nome, email}, e a data em "data" ou "data_envio".
+func (m *Message) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		ID        int             `json:"id"`
+		Assunto   string          `json:"assunto"`
+		Data      string          `json:"data"`
+		DataEnvio string          `json:"data_envio"`
+		Remetente json.RawMessage `json:"remetente"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	m.ID, m.Assunto, m.Data = raw.ID, raw.Assunto, raw.Data
+	if m.Data == "" {
+		m.Data = raw.DataEnvio
+	}
+	var obj struct {
+		Nome string `json:"nome"`
+	}
+	if json.Unmarshal(raw.Remetente, &obj) == nil && obj.Nome != "" {
+		m.Remetente = obj.Nome
+	} else {
+		_ = json.Unmarshal(raw.Remetente, &m.Remetente)
+	}
+	return nil
 }
 
 type MessagesResponse struct {

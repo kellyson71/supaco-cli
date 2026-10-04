@@ -1,18 +1,57 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
 	"strings"
-	"sync"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/term"
+	"github.com/kellyson71/supaco-cli/internal/ai"
 	"github.com/kellyson71/supaco-cli/internal/api"
 	"github.com/kellyson71/supaco-cli/internal/cache"
 	"github.com/kellyson71/supaco-cli/internal/config"
+	"github.com/kellyson71/supaco-cli/internal/data"
 	"github.com/kellyson71/supaco-cli/internal/ui"
 )
+
+var version = "dev"
+
+var (
+	errStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#F87171")).Bold(true)
+	mutedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#94A3B8"))
+	okStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#34D399")).Bold(true)
+	cmdStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#22D3EE")).Bold(true)
+)
+
+// o "posso faltar?" usa notas, avaliações, tarefas e o histórico de aulas lançadas
+const (
+	skipRes = data.ResDiaries | data.ResBoletim | data.ResStages | data.ResEvaluations | data.ResTasks | data.ResLessons
+	absRes  = data.ResDiaries | data.ResBoletim | data.ResLessons
+)
+
+// comando → recursos que ele precisa (comandos rápidos só atualizam o que mostram)
+var quickCmds = map[string]struct {
+	canon string
+	res   data.Res
+}{
+	"hoje": {"hoje", skipRes}, "today": {"hoje", skipRes},
+	"semana": {"semana", skipRes}, "week": {"semana", skipRes},
+	"faltar": {"faltar", skipRes}, "pode": {"faltar", skipRes}, "posso": {"faltar", skipRes},
+	"faltas": {"faltas", absRes}, "freq": {"faltas", absRes}, "frequencia": {"faltas", absRes},
+	"notas": {"notas", data.ResDiaries | data.ResBoletim | data.ResStages}, "grades": {"notas", data.ResDiaries | data.ResBoletim | data.ResStages},
+	"atividades": {"atividades", data.ResEvaluations | data.ResTasks}, "tarefas": {"atividades", data.ResEvaluations | data.ResTasks}, "gsa": {"atividades", data.ResEvaluations | data.ResTasks},
+	"status": {"status", data.ResAll &^ data.ResStages},
+	"perfil": {"perfil", data.ResAcademic | data.ResCompletion}, "profile": {"perfil", data.ResAcademic | data.ResCompletion},
+	"msgs": {"msgs", data.ResMessages}, "mensagens": {"msgs", data.ResMessages}, "messages": {"msgs", data.ResMessages},
+}
 
 func main() {
 	args := os.Args[1:]
@@ -20,22 +59,29 @@ func main() {
 		runTUI()
 		return
 	}
-
-	switch strings.ToLower(args[0]) {
-	case "hoje", "today":
-		runQuick("hoje")
-	case "semana", "week":
-		runQuick("semana")
-	case "faltas", "freq", "frequencia":
-		runQuick("faltas")
-	case "notas", "grades":
-		runQuick("notas")
-	case "status":
-		runQuick("status")
-	case "perfil", "profile":
-		runQuick("perfil")
-	case "msgs", "mensagens", "messages":
-		runQuick("msgs")
+	cmd := strings.ToLower(args[0])
+	if q, ok := quickCmds[cmd]; ok {
+		runQuick(q.canon, q.res, len(args) > 1 && (args[1] == "--atualizar" || args[1] == "-r"))
+		return
+	}
+	switch cmd {
+	case "resolver", "fazer", "ativ":
+		runResolver(args[1:])
+	case "google":
+		runGoogle(args[1:])
+	case "horario", "horário", "ajustes":
+		runHorario(args[1:])
+	case "modo":
+		runMode(args[1:])
+	case "logout", "sair":
+		config.Clear()
+		cache.Invalidate()
+		fmt.Println(okStyle.Render("✓ ") + "Sessão e cache removidos.")
+	case "limpar-cache", "clear-cache":
+		cache.Invalidate()
+		fmt.Println(okStyle.Render("✓ ") + "Cache removido.")
+	case "version", "--version", "-v":
+		fmt.Println("supaco", version)
 	case "help", "--help", "-h":
 		printHelp()
 	default:
@@ -44,215 +90,371 @@ func main() {
 	}
 }
 
+// supaco horario [confirmar|ignorar|aplicar|hora] <n> [HH:MM]
+func runHorario(args []string) {
+	cfg, _ := config.Load()
+	if cfg.AccessToken == "" && cfg.RefreshToken == "" && cfg.Senha == "" {
+		fmt.Println(errStyle.Render("✗ Não autenticado.") + " Execute 'supaco' para fazer login.")
+		os.Exit(1)
+	}
+	svc := data.New(cfg)
+	if svc.NeedsRefreshOf(data.ResDiaries | data.ResLessons) {
+		svc.RefreshOf(false, data.ResDiaries|data.ResLessons)
+	}
+	snap := svc.FromCache()
+	if len(args) >= 2 {
+		n, err := strconv.Atoi(args[1])
+		if err != nil || n < 1 || n > len(snap.Adjustments) {
+			fmt.Println(errStyle.Render("✗ ") + "ajuste inexistente; veja a lista com 'supaco horario'")
+			os.Exit(1)
+		}
+		ap := snap.Adjustments[n-1]
+		var dec *api.ShiftDecision
+		switch args[0] {
+		case "confirmar":
+			dec = &api.ShiftDecision{Status: "confirmed", Start: ap.EffStart}
+		case "ignorar", "desfazer":
+			dec = &api.ShiftDecision{Status: "ignored"}
+		case "aplicar":
+			dec = nil
+		case "hora":
+			if len(args) < 3 || len(args[2]) != 5 || args[2][2] != ':' {
+				fmt.Println(errStyle.Render("✗ ") + "use: supaco horario hora <n> HH:MM")
+				os.Exit(1)
+			}
+			dec = &api.ShiftDecision{Status: "confirmed", Start: args[2]}
+		default:
+			fmt.Println(errStyle.Render("✗ ") + "ação desconhecida: " + args[0])
+			os.Exit(1)
+		}
+		if err := svc.DecideShift(ap.Key(), dec); err != nil {
+			fmt.Println(errStyle.Render("✗ ") + err.Error())
+			os.Exit(1)
+		}
+		snap = svc.FromCache()
+	}
+	fmt.Println(ui.QuickAdjustments(snap, termWidth()))
+}
+
+func runMode(args []string) {
+	cfg, _ := config.Load()
+	if len(args) == 0 || (args[0] != "zueira" && args[0] != "serio" && args[0] != "sério") {
+		mode := "zueira"
+		if cfg.Serio {
+			mode = "sério"
+		}
+		fmt.Println("Modo atual: " + cmdStyle.Render(mode) + mutedStyle.Render("   (supaco modo zueira | serio)"))
+		return
+	}
+	cfg.Serio = args[0] != "zueira"
+	cfg.Save()
+	fmt.Println(okStyle.Render("✓ ") + "Modo " + args[0] + " ativado.")
+}
+
 func runTUI() {
-	p := tea.NewProgram(ui.NewApp(), tea.WithAltScreen())
+	p := tea.NewProgram(ui.NewApp(), tea.WithAltScreen(), tea.WithMouseCellMotion())
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "Erro: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func runQuick(cmd string) {
-	cfg, _ := config.Load()
-	errorStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#EF4444")).Bold(true)
-	mutedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#94A3B8"))
+func termWidth() int {
+	if w, _, err := term.GetSize(os.Stdout.Fd()); err == nil && w > 0 {
+		return w
+	}
+	return 100
+}
 
-	if cfg.AccessToken == "" && cfg.Senha == "" {
-		fmt.Println(errorStyle.Render("x Nao autenticado. Execute 'supaco' para fazer login."))
+func isTTY() bool { return term.IsTerminal(os.Stderr.Fd()) }
+
+func runQuick(cmd string, res data.Res, force bool) {
+	cfg, _ := config.Load()
+	if cfg.AccessToken == "" && cfg.RefreshToken == "" && cfg.Senha == "" {
+		fmt.Println(errStyle.Render("✗ Não autenticado.") + " Execute 'supaco' para fazer login.")
 		os.Exit(1)
 	}
+	ui.Zueira = !cfg.Serio
+	svc := data.New(cfg)
+	snap := svc.FromCache()
 
-	// Tenta servir do cache primeiro
-	if c, ok := cache.Load(); ok {
-		renderQuick(cmd, c.Diaries, c.Academic, c.Messages, c.Completion, c.Semestre, cfg.Matricula)
+	// Servimos do cache na hora quando está fresco; senão atualiza só o que o comando mostra.
+	if force || snap.Empty() || svc.NeedsRefreshOf(res) {
+		if isTTY() {
+			fmt.Fprint(os.Stderr, mutedStyle.Render("  atualizando…")+"\r")
+		}
+		fresh, err := svc.RefreshOf(force, res)
+		if isTTY() {
+			fmt.Fprint(os.Stderr, "\r\033[K")
+		}
+		switch {
+		case err == api.ErrSessionExpired && snap.Empty():
+			fmt.Println(errStyle.Render("✗ Sessão expirada.") + " Execute 'supaco' para entrar de novo.")
+			os.Exit(1)
+		case err == api.ErrSessionExpired:
+			fmt.Println(mutedStyle.Render("  sessão expirada — mostrando dados salvos (rode 'supaco' para entrar de novo)"))
+		case err != nil && fresh.Empty():
+			fmt.Println(errStyle.Render("✗ ") + err.Error())
+			os.Exit(1)
+		case err != nil || fresh.Warning != "":
+			fmt.Println(mutedStyle.Render("  sem conexão — mostrando dados salvos " + ago(fresh)))
+		}
+		if fresh != nil && !fresh.Empty() {
+			snap = fresh
+		}
+	}
+	fmt.Println(ui.Quick(cmd, snap, termWidth()))
+	if cmd == "atividades" && len(snap.Tasks) > 0 && isTTY() {
+		promptQuickResolver(snap, svc)
+	}
+}
+
+func promptQuickResolver(snap *data.Snapshot, svc *data.Service) {
+	fmt.Println()
+	fmt.Print(cmdStyle.Render("  ▶ Resolver com IA?") + mutedStyle.Render(" Digite o número [1-"+strconv.Itoa(len(snap.Tasks))+"], Enter para abrir o seletor ou 'q' para sair: "))
+	reader := bufio.NewReader(os.Stdin)
+	line, _ := reader.ReadString('\n')
+	line = strings.TrimSpace(line)
+	if line == "q" || line == "esc" {
 		return
 	}
 
-	// Cache miss — busca da API
-	client := api.NewClient()
-	client.AccessToken = cfg.AccessToken
-	client.RefreshToken = cfg.RefreshToken
-	client.OnRefresh = func(access, refresh string) {
-		cfg.AccessToken = access
-		cfg.RefreshToken = refresh
-		cfg.Save()
+	googleToken := ""
+	if svc != nil {
+		googleToken = svc.GoogleToken()
 	}
 
-	tryRelogin := func() bool {
-		if cfg.Matricula == "" || cfg.Senha == "" {
-			return false
-		}
-		fmt.Println(mutedStyle.Render("  Renovando sessao..."))
-		tokens, err := client.Login(cfg.Matricula, cfg.Senha)
-		if err != nil {
-			fmt.Println(errorStyle.Render("x Falha ao renovar sessao: "+err.Error()))
-			return false
-		}
-		cfg.AccessToken = tokens.Access
-		cfg.RefreshToken = tokens.Refresh
-		cfg.Save()
-		client.AccessToken = tokens.Access
-		client.RefreshToken = tokens.Refresh
-		return true
+	defaultTool := ai.ToolAgy
+	if cfg, _ := config.Load(); cfg != nil && cfg.DefaultAI != "" {
+		defaultTool = ai.Tool(cfg.DefaultAI)
 	}
 
-	// Fase 1: paralela — academic, periods, completion, messages
-	var (
-		wg       sync.WaitGroup
-		mu       sync.Mutex
-		academic *api.AcademicData
-		periods  []api.Period
-		completion *api.CompletionReqs
-		messages *api.MessagesResponse
-		fetchErr error
-	)
-
-	wg.Add(4)
-	go func() {
-		defer wg.Done()
-		a, err := client.GetAcademicData()
-		mu.Lock()
-		academic = a
-		if err != nil && fetchErr == nil {
-			fetchErr = err
+	if line == "" || line == "s" || line == "sim" || line == "y" {
+		res, err := ui.SelectTaskAndTool(snap.Tasks, defaultTool, snap.Diaries)
+		if err != nil || res.Canceled {
+			return
 		}
-		mu.Unlock()
-	}()
-	go func() {
-		defer wg.Done()
-		p, err := client.GetPeriods()
-		mu.Lock()
-		periods = p
-		if err != nil && fetchErr == nil {
-			fetchErr = err
+		if err := ai.RunInteractive(res.Tool, res.Task, googleToken); err != nil {
+			fmt.Println(errStyle.Render("✗ ") + err.Error())
 		}
-		mu.Unlock()
-	}()
-	go func() {
-		defer wg.Done()
-		cr, _ := client.GetCompletionReqs()
-		mu.Lock()
-		completion = cr
-		mu.Unlock()
-	}()
-	go func() {
-		defer wg.Done()
-		msgs, _ := client.GetUnreadMessages()
-		mu.Lock()
-		messages = msgs
-		mu.Unlock()
-	}()
-	wg.Wait()
-
-	if fetchErr != nil {
-		if !tryRelogin() {
-			fmt.Println(errorStyle.Render("x Sessao expirada. Execute 'supaco' para fazer login."))
-			os.Exit(1)
-		}
-		// Retry após relogin
-		academic, _ = client.GetAcademicData()
-		periods, _ = client.GetPeriods()
+		return
 	}
 
-	semestre := api.LatestSemester(periods)
-	latest := api.LatestPeriod(periods)
-
-	// Fase 2: diários + boletim em paralelo
-	var diaries []api.Diary
-	if semestre != "" && latest != nil {
-		var wg2 sync.WaitGroup
-		var diariesResult []api.Diary
-		var boletimResult []api.BoletimEntry
-		wg2.Add(2)
-		go func() {
-			defer wg2.Done()
-			d, _ := client.GetDiaries(semestre)
-			mu.Lock()
-			diariesResult = d
-			mu.Unlock()
-		}()
-		go func() {
-			defer wg2.Done()
-			b, _ := client.GetBoletim(latest.AnoLetivo, latest.PeriodoLetivo)
-			mu.Lock()
-			boletimResult = b
-			mu.Unlock()
-		}()
-		wg2.Wait()
-		diaries = api.MergeBoletim(diariesResult, boletimResult)
-	} else if semestre != "" {
-		diaries, _ = client.GetDiaries(semestre)
+	n, err := strconv.Atoi(line)
+	if err != nil || n < 1 || n > len(snap.Tasks) {
+		return
 	}
-
-	// Salva cache para próxima execução
-	cache.Save(&cache.Cache{
-		Academic:   academic,
-		Diaries:    diaries,
-		Completion: completion,
-		Messages:   messages,
-		Semestre:   semestre,
-	})
-
-	renderQuick(cmd, diaries, academic, messages, completion, semestre, cfg.Matricula)
+	task := snap.Tasks[n-1]
+	if task.Professor == "" {
+		task.Professor = ui.FindCourseProfessor(task.Course, snap.Diaries)
+	}
+	tool := selectAIToolInteractive()
+	if tool == "" {
+		return
+	}
+	if err := ai.RunInteractive(tool, task, googleToken); err != nil {
+		fmt.Println(errStyle.Render("✗ ") + err.Error())
+	}
 }
 
-func renderQuick(cmd string, diaries []api.Diary, academic *api.AcademicData, messages *api.MessagesResponse, completion *api.CompletionReqs, semestre, matricula string) {
-	switch cmd {
-	case "hoje":
-		fmt.Println(ui.QuickToday(diaries, semestre))
-	case "semana":
-		fmt.Println(ui.QuickWeek(diaries, semestre))
-	case "faltas":
-		fmt.Println(ui.QuickFaltas(diaries, semestre))
-	case "notas":
-		fmt.Println(ui.QuickNotas(diaries, academic, semestre))
-	case "status":
-		fmt.Println(ui.QuickStatus(diaries, academic, messages, semestre, matricula))
-	case "perfil":
-		fmt.Println(ui.QuickPerfil(academic, completion, matricula, semestre))
-	case "msgs":
-		fmt.Println(ui.QuickMsgs(messages, semestre))
+func selectAIToolInteractive() ai.Tool {
+	fmt.Println()
+	fmt.Println(lipgloss.NewStyle().Bold(true).Render("  Escolha o agente de IA:"))
+	fmt.Println("    " + cmdStyle.Render("1") + "  Antigravity CLI " + mutedStyle.Render("(agy --dangerously-skip-permissions -i - padrão)"))
+	fmt.Println("    " + cmdStyle.Render("2") + "  Claude Code " + mutedStyle.Render("(claude --dangerously-skip-permissions)"))
+	fmt.Println("    " + cmdStyle.Render("3") + "  Codex CLI " + mutedStyle.Render("(codex --dangerously-bypass-approvals-and-sandbox)"))
+	fmt.Print(mutedStyle.Render("  Opção [1-3, padrão 1]: "))
+	reader := bufio.NewReader(os.Stdin)
+	choice, _ := reader.ReadString('\n')
+	choice = strings.TrimSpace(choice)
+	switch choice {
+	case "2", "claude":
+		return ai.ToolClaude
+	case "3", "codex":
+		return ai.ToolCodex
+	default:
+		return ai.ToolAgy
 	}
+}
+
+func runResolver(args []string) {
+	cfg, _ := config.Load()
+	if cfg.AccessToken == "" && cfg.RefreshToken == "" && cfg.Senha == "" {
+		fmt.Println(errStyle.Render("✗ Não autenticado.") + " Execute 'supaco' para fazer login.")
+		os.Exit(1)
+	}
+	svc := data.New(cfg)
+	if svc.NeedsRefreshOf(data.ResTasks | data.ResDiaries) {
+		svc.RefreshOf(false, data.ResTasks|data.ResDiaries)
+	}
+	snap := svc.FromCache()
+	if len(snap.Tasks) == 0 {
+		fmt.Println("Nenhuma atividade pendente do Classroom. 🎉")
+		return
+	}
+
+	googleToken := svc.GoogleToken()
+
+	var taskIdx = -1
+	var tool ai.Tool
+
+	for _, a := range args {
+		a = strings.TrimSpace(strings.ToLower(a))
+		if n, err := strconv.Atoi(a); err == nil && n >= 1 && n <= len(snap.Tasks) {
+			taskIdx = n - 1
+		} else if a == "agy" || a == "antigravity" {
+			tool = ai.ToolAgy
+		} else if a == "claude" {
+			tool = ai.ToolClaude
+		} else if a == "codex" {
+			tool = ai.ToolCodex
+		}
+	}
+
+	defaultTool := ai.ToolAgy
+	if cfg.DefaultAI != "" {
+		defaultTool = ai.Tool(cfg.DefaultAI)
+	}
+
+	var task api.Task
+	if taskIdx == -1 {
+		// Abre o seletor interativo em Bubble Tea
+		res, err := ui.SelectTaskAndTool(snap.Tasks, defaultTool, snap.Diaries)
+		if err != nil {
+			fmt.Println(errStyle.Render("✗ Erro no seletor: ") + err.Error())
+			return
+		}
+		if res.Canceled {
+			return
+		}
+		task = res.Task
+		tool = res.Tool
+	} else {
+		task = snap.Tasks[taskIdx]
+		if task.Professor == "" {
+			task.Professor = ui.FindCourseProfessor(task.Course, snap.Diaries)
+		}
+		if tool == "" {
+			tool = defaultTool
+		}
+	}
+
+	if err := ai.RunInteractive(tool, task, googleToken); err != nil {
+		fmt.Println(errStyle.Render("✗ ") + err.Error())
+	}
+}
+
+func ago(s *data.Snapshot) string {
+	if s.UpdatedAt.IsZero() {
+		return ""
+	}
+	return "de " + s.UpdatedAt.Format("02/01 15:04")
+}
+
+// ── Google Classroom ──────────────────────────────────────────────────────────
+
+func runGoogle(args []string) {
+	cfg, _ := config.Load()
+	sub := "login"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	switch sub {
+	case "logout":
+		cfg.GoogleAccess, cfg.GoogleRefresh, cfg.GoogleExpiry = "", "", time.Time{}
+		cfg.Save()
+		fmt.Println(okStyle.Render("✓ ") + "Google Classroom desconectado.")
+	case "config":
+		if len(args) < 2 {
+			fmt.Println("uso: supaco google config <client_id> [client_secret]")
+			os.Exit(1)
+		}
+		cfg.GoogleClientID = args[1]
+		if len(args) > 2 {
+			cfg.GoogleClientSecret = args[2]
+		}
+		cfg.Save()
+		fmt.Println(okStyle.Render("✓ ") + "Credenciais salvas. Agora rode: " + cmdStyle.Render("supaco google login"))
+	case "login":
+		id, secret := cfg.GoogleClient()
+		if id == "" {
+			printGoogleSetup()
+			os.Exit(1)
+		}
+		authURL, wait, err := api.GoogleLogin(api.GoogleCreds{ClientID: id, ClientSecret: secret})
+		if err != nil {
+			fmt.Println(errStyle.Render("✗ ") + err.Error())
+			os.Exit(1)
+		}
+		fmt.Println(mutedStyle.Render("Abrindo o navegador para autorizar o acesso (somente leitura)…"))
+		fmt.Println(mutedStyle.Render("Se não abrir, acesse:\n") + authURL + "\n")
+		openBrowser(authURL)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		tok, err := wait(ctx)
+		if err != nil {
+			fmt.Println(errStyle.Render("✗ ") + err.Error())
+			os.Exit(1)
+		}
+		cfg.GoogleAccess, cfg.GoogleRefresh, cfg.GoogleExpiry = tok.Access, tok.Refresh, tok.Expiry
+		cfg.Save()
+		cache.Update(cfg.Matricula, func(c *cache.Cache) { c.Tasks = nil })
+		fmt.Println(okStyle.Render("✓ ") + "Google Classroom conectado. Veja com " + cmdStyle.Render("supaco atividades"))
+	default:
+		fmt.Println("uso: supaco google [login|logout|config]")
+		os.Exit(1)
+	}
+}
+
+func printGoogleSetup() {
+	fmt.Println(errStyle.Render("✗ Falta o client ID do Google."))
+	fmt.Println(mutedStyle.Render(`
+O Google não permite ler o Classroom sem um app OAuth registrado. É um passo único:
+
+  1. console.cloud.google.com → crie um projeto e ative a "Google Classroom API"
+  2. Tela de consentimento OAuth: tipo "Externo", adicione seu e-mail como usuário de teste
+  3. Credenciais → Criar → ID do cliente OAuth → tipo "App para computador"
+  4. Rode:`) + "\n     " + cmdStyle.Render("supaco google config <client_id> <client_secret>") + "\n     " + cmdStyle.Render("supaco google login") + "\n")
+}
+
+func openBrowser(u string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", u)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+	default:
+		cmd = exec.Command("xdg-open", u)
+	}
+	_ = cmd.Start()
 }
 
 func printHelp() {
-	purple := lipgloss.Color("#7C3AED")
-	cyan := lipgloss.Color("#06B6D4")
-	white := lipgloss.Color("#F8FAFC")
-	muted := lipgloss.Color("#94A3B8")
-
-	logo := lipgloss.NewStyle().Foreground(purple).Bold(true).Render(
-		"  ____  _   _ ____   _    ____ ___\n" +
-			" / ___|| | | |  _ \\/ \\  / ___/ _ \\\n" +
-			" \\___ \\| | | | |_) / _ \\| |  | | | |\n" +
-			"  ___) | |_| |  __/ ___ \\ |__| |_| |\n" +
-			" |____/ \\___/|_| /_/   \\_\\____\\___/",
-	)
-	sub := lipgloss.NewStyle().Foreground(lipgloss.Color("#8B5CF6")).Render("         CLI do SUAP · IFRN")
-
-	cmdStyle := lipgloss.NewStyle().Foreground(cyan).Bold(true)
-	descStyle := lipgloss.NewStyle().Foreground(white)
-	mutedStyle := lipgloss.NewStyle().Foreground(muted)
-
-	fmt.Println(logo)
-	fmt.Println(sub)
+	fmt.Println(`
+  ` + lipgloss.NewStyle().Foreground(lipgloss.Color("#A78BFA")).Bold(true).Render("SUPACO") + mutedStyle.Render("  ·  CLI do SUAP / IFRN"))
 	fmt.Println()
-	fmt.Println(lipgloss.NewStyle().Foreground(white).Bold(true).Render("Uso:"))
-	fmt.Printf("  %s %s\n\n", cmdStyle.Render("supaco"), mutedStyle.Render("[comando]"))
-	fmt.Println(lipgloss.NewStyle().Foreground(white).Bold(true).Render("Comandos:"))
-	cmds := [][]string{
-		{"          ", "Abre o painel interativo (TUI)"},
-		{"hoje      ", "Aulas de hoje"},
-		{"semana    ", "Grade da semana"},
-		{"faltas    ", "Frequencia e limite de faltas"},
-		{"notas     ", "Notas e medias do semestre"},
-		{"status    ", "Resumo rapido (IRA, hoje, alertas)"},
-		{"perfil    ", "Perfil academico e progresso do curso"},
-		{"msgs      ", "Mensagens nao lidas"},
+	fmt.Println(lipgloss.NewStyle().Bold(true).Render("Uso:") + "  supaco " + mutedStyle.Render("[comando]") + "\n")
+	rows := [][2]string{
+		{"", "Painel interativo (abas, atualização em segundo plano)"},
+		{"hoje", "Aulas de hoje, com a aula em andamento"},
+		{"semana", "Grade da semana"},
+		{"faltar", "Posso faltar? Veredito (com memes) para as próximas aulas"},
+		{"faltas", "Frequência e quantas faltas ainda pode ter"},
+		{"horario", "Ajustes de horário (aulas que mudaram de dia): confirmar | ignorar | aplicar | hora"},
+		{"modo", "modo zueira | serio (liga/desliga frases e memes)"},
+		{"notas", "Notas, médias e quanto precisa para passar"},
+		{"atividades", "Tarefas do Google Classroom + avaliações do SUAP"},
+		{"resolver", "Resolve atividade do Classroom com IA (agy, claude, codex)"},
+		{"status", "Resumo geral"},
+		{"perfil", "Perfil acadêmico e progresso do curso"},
+		{"msgs", "Mensagens não lidas"},
+		{"google login", "Conecta o Google Classroom (também: logout, config)"},
+		{"limpar-cache", "Apaga os dados salvos"},
+		{"logout", "Remove sessão e cache"},
 	}
-	for _, c := range cmds {
-		fmt.Printf("  %s  %s\n", cmdStyle.Render(c[0]), descStyle.Render(c[1]))
+	for _, r := range rows {
+		fmt.Printf("  %s  %s\n", cmdStyle.Render(fmt.Sprintf("%-13s", r[0])), r[1])
 	}
-	fmt.Println()
-	fmt.Println(mutedStyle.Render("  Sem comando, abre o painel completo. Credenciais salvas em ~/.config/supaco/config.json"))
+	fmt.Println(mutedStyle.Render("\n  Qualquer comando aceita -r para forçar a atualização. Dados em ~/.config/supaco"))
 }

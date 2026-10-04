@@ -8,19 +8,11 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// Simple ASCII art — sem Unicode block chars que quebram em terminais
-const logoASCII = `
-  ____  _   _ ____   _    ____ ___
- / ___|| | | |  _ \ / \  / ___/ _ \
- \___ \| | | | |_) / _ \| |  | | | |
-  ___) | |_| |  __/ ___ \ |__| |_| |
- |____/ \___/|_| /_/   \_\____\___/`
-
 type loginModel struct {
-	inputs      []textinput.Model
-	focused     int
-	err         string
-	loading     bool
+	inputs       []textinput.Model
+	focused      int
+	err          string
+	loading      bool
 	lembrarSenha bool
 }
 
@@ -103,103 +95,43 @@ func (m loginModel) Update(msg tea.Msg) (loginModel, tea.Cmd) {
 }
 
 func (m loginModel) View(width, height int) string {
-	logoLine := lipgloss.NewStyle().
-		Foreground(purple).
-		Bold(true).
-		Render(logoASCII)
-
-	tagLine := lipgloss.NewStyle().
-		Foreground(violet).
-		Render("         CLI do SUAP · IFRN")
-
-	// Form
-	matLabel := InputLabelStyle.Render(" Matricula")
-	var matInput string
-	if m.focused == 0 {
-		matInput = InputFocusedStyle.Width(32).Render(m.inputs[0].View())
-	} else {
-		matInput = InputBlurredStyle.Width(32).Render(m.inputs[0].View())
+	field := func(label string, idx int) string {
+		style := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(cLine).Padding(0, 1).Width(34)
+		lbl := sDim.Render(label)
+		if m.focused == idx {
+			style = style.BorderForeground(cAccent)
+			lbl = sAccent.Render(label)
+		}
+		return lbl + "\n" + style.Render(m.inputs[idx].View())
 	}
 
-	pwdLabel := InputLabelStyle.Render(" Senha")
-	var pwdInput string
-	if m.focused == 1 {
-		pwdInput = InputFocusedStyle.Width(32).Render(m.inputs[1].View())
-	} else {
-		pwdInput = InputBlurredStyle.Width(32).Render(m.inputs[1].View())
+	check := "[ ]"
+	if m.lembrarSenha {
+		check = "[x]"
 	}
-
-	var btn string
-	if m.loading {
-		btn = InfoStyle.Render("  Autenticando...")
-	} else {
-		btn = lipgloss.NewStyle().
-			Foreground(white).
-			Background(purple).
-			Bold(true).
-			Padding(0, 4).
-			Render("Entrar →")
-	}
-
-	// Lembrar senha toggle
-	var toggleLine string
+	toggle := sDim.Render("  Lembrar senha ") + sCyan.Bold(true).Render(check)
 	if m.focused == 2 {
-		check := "[ ]"
-		if m.lembrarSenha {
-			check = "[x]"
-		}
-		toggleLine = lipgloss.NewStyle().
-			Foreground(violet).Bold(true).
-			Render(" > ") +
-			InputLabelStyle.Render("Lembrar senha? ") +
-			lipgloss.NewStyle().Foreground(cyan).Bold(true).Render(check) +
-			MutedStyle.Render("  espaco para alternar")
-	} else {
-		check := "[ ]"
-		if m.lembrarSenha {
-			check = "[x]"
-		}
-		toggleLine = MutedStyle.Render("   Lembrar senha? "+check)
+		toggle = sAccent.Render("› ") + sBold.Render("Lembrar senha ") + sCyan.Bold(true).Render(check) + sFaint.Render("  espaço alterna")
 	}
 
+	btn := pill("  Entrar →  ", ToneInfo)
+	if m.loading {
+		btn = sCyan.Render("Autenticando…")
+	}
 	errMsg := ""
 	if m.err != "" {
-		errMsg = DangerStyle.Render(" x " + m.err)
+		errMsg = sBad.Render("✗ " + m.err)
 	}
 
-	help := MutedStyle.Render("tab · enter · ctrl+c sair")
-
-	formInner := lipgloss.JoinVertical(lipgloss.Left,
-		matLabel,
-		matInput,
-		"",
-		pwdLabel,
-		pwdInput,
-		"",
-		toggleLine,
-		"",
-		" "+btn,
-		"",
+	form := lipgloss.JoinVertical(lipgloss.Left,
+		field("Matrícula", 0), "",
+		field("Senha", 1), "",
+		toggle, "",
+		btn, "",
 		errMsg,
-		"",
-		help,
+		sFaint.Render("tab alterna · enter confirma · ctrl+c sai"),
 	)
-
-	box := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(purple).
-		Padding(1, 2).
-		Width(40).
-		Render(formInner)
-
-	// Centraliza verticalmente: logo + box
-	content := lipgloss.JoinVertical(lipgloss.Left,
-		logoLine,
-		tagLine,
-		"",
-		strings.Repeat(" ", 2)+box,
-	)
-
+	content := lipgloss.JoinVertical(lipgloss.Center, logo(), sDim.Render("CLI do SUAP · IFRN"), "", card(form, 44, ToneNeutral))
 	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, content)
 }
 
