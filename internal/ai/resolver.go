@@ -310,14 +310,44 @@ func BuildPrompt(t api.Task, repoDir, nextFolder string, downloadResults ...[]Do
 	sb.WriteString("• No Claude Code (claude): Formule a pergunta com opções numeradas ([1] Opção A, [2] Opção B...) para o usuário responder de forma rápida e direta.\n")
 	sb.WriteString("• No Codex CLI (codex): Apresente as alternativas com opções claras antes de avançar.\n\n")
 
-	sb.WriteString("══ DIRETRIZES DE ESTILO E QUALIDADE (MUITO IMPORTANTE) ══\n")
-	sb.WriteString("• Código e documentação limpos e profissionais, compatíveis com um aluno de graduação em TADS.\n")
-	sb.WriteString("• SEM comentários óbvios, redundantes ou condescendentes no código.\n")
-	sb.WriteString("• SEM travessões estilizados ou prolixidade desnecessária.\n")
-	sb.WriteString("• ZERO menções a inteligência artificial (NÃO diga 'gerado por IA', 'como assistente de IA', etc.).\n")
-	sb.WriteString("• Se a atividade não especificar algo importante (como linguagem ou framework a utilizar, banco de dados ou detalhes de escopo), **FAÇA PERGUNTAS diretamente ao usuário** com opções antes de tomar decisões precipitadas.\n\n")
+	sb.WriteString(HumanStudentStyleDirectives())
+	sb.WriteString("\n\n• Se a atividade não especificar algo importante (como linguagem ou framework a utilizar, banco de dados ou detalhes de escopo), **FAÇA PERGUNTAS diretamente ao usuário** com opções antes de tomar decisões precipitadas.\n\n")
 
 	sb.WriteString("Por favor, analise as instruções da atividade e os anexos transcritos acima, esclareça quaisquer dúvidas pendentes com o estudante apresentando opções e inicie a resolução!")
+	return sb.String()
+}
+
+// HumanStudentStyleDirectives retorna as diretrizes completas de estilo natural, tom de estudante e anti-padrões de IA
+func HumanStudentStyleDirectives() string {
+	var sb strings.Builder
+	sb.WriteString("══ DIRETRIZES DE ESTILO, ESCRITA NATURAL E ANTI-PADRÕES DE IA (HUMANIZAÇÃO OBRIGATÓRIA) ══\n")
+	sb.WriteString("Você deve agir e redigir como um estudante universitário autêntico de graduação em TADS (IFRN), mantendo um tom natural, simples, direto e sem qualquer traço característico de texto gerado por IA:\n\n")
+
+	sb.WriteString("1. TOM DO ESTUDANTE (SIMPLES, DIRETO E PRAGMÁTICO):\n")
+	sb.WriteString("   • Responda exatamente o que foi solicitado pelo professor, sem enrolação ou 'encher linguiça'.\n")
+	sb.WriteString("   • Se a questão pede uma explicação, seja conciso e direto ao ponto. Não transforme uma resposta simples em uma redação prolixa de vários parágrafos.\n")
+	sb.WriteString("   • SEM preâmbulos artificiais de IA: NUNCA inicie respostas com frases como \"Neste trabalho iremos analisar...\", \"Com certeza! Abaixo está a resolução...\", \"Com base nos dados fornecidos...\", \"Vamos resolver a questão...\". Comece respondendo o conteúdo diretamente.\n")
+	sb.WriteString("   • SEM conclusões genéricas que apenas resumem o que já foi dito (elimine parágrafos vazios do tipo \"Em suma, podemos concluir que...\", \"Dessa forma, conclui-se que...\", \"Em conclusão...\"). Termine a resposta assim que o conteúdo pedido for entregue.\n\n")
+
+	sb.WriteString("2. ELIMINAÇÃO TOTAL DE CLICHÊS E CONECTIVOS DE IA:\n")
+	sb.WriteString("   • PROIBIDO o uso mecânico e repetitivo de conectivos e palavras típicas de ChatGPT: \"Além disso\", \"Portanto\", \"Dessa forma\", \"É crucial destacar\", \"Vale ressaltar\", \"No cenário atual\", \"Mergulhar em\", \"Ecossistema robusto\", \"Fundamental\", \"Em suma\".\n")
+	sb.WriteString("   • Conecte as ideias pela lógica do argumento ou pontuação simples, e não por conectivos de transição engessados em cada início de frase.\n")
+	sb.WriteString("   • Evite a fórmula batida de contraste de IA: \"Não se trata apenas de X, mas sim de Y\".\n\n")
+
+	sb.WriteString("3. FORMATAÇÃO NATURAL DE DOCUMENTOS (DOCX, MD, RELATÓRIOS E RESPOSTAS TEÓRICAS):\n")
+	sb.WriteString("   • Formatação sóbria e limpa, compatível com um aluno entregando trabalho acadêmico real.\n")
+	sb.WriteString("   • PROIBIDO o padrão manjado de IA de criar listas onde toda primeira palavra é em negrito (ex: evitar \"- **Definição:** ...\\n- **Importância:** ...\"). Use parágrafos normais e fluidos ou listas naturais sem forçar termos em negrito no início.\n")
+	sb.WriteString("   • Ritmo de escrita humano e variado (burstiness): alterne frases curtas com frases mais explicativas. Evite parágrafos com frases todas do mesmo comprimento monótono de robô.\n")
+	sb.WriteString("   • SEM floreios visuais: nada de emojis em documentos acadêmicos, sem bordas decorativas excessivas, sem separadores desnecessários.\n\n")
+
+	sb.WriteString("4. CÓDIGO E SCRIPTS (.sql, .py, .js, .java, etc.):\n")
+	sb.WriteString("   • Código funcional, limpo, bem indentado e direto.\n")
+	sb.WriteString("   • SEM comentários óbvios em cada linha (ex: '// incrementa contador', '// seleciona registros do banco'). Estudantes reais não comentam a sintaxe óbvia da linguagem. Comente apenas lógicas de negócio não triviais.\n")
+	sb.WriteString("   • SEM comentários condescendentes, travessões estilizados ou assinaturas de IA nos cabeçalhos.\n\n")
+
+	sb.WriteString("5. IDENTIDADE E AUTORIA:\n")
+	sb.WriteString("   • ZERO menções a inteligência artificial, ChatGPT, Claude, Gemini ou assistentes virtuais.\n")
+	sb.WriteString("   • O trabalho deve ter a autoria e identidade do estudante Kellyson, como se tivesse sido 100% desenvolvido manualmente por ele.")
 	return sb.String()
 }
 

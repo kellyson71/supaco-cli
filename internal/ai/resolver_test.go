@@ -62,6 +62,21 @@ func TestBuildPrompt(t *testing.T) {
 	if !strings.Contains(prompt, "FAÇA PERGUNTAS diretamente ao usuário") {
 		t.Error("prompt não contém a instrução de fazer perguntas")
 	}
+	if !strings.Contains(prompt, "ANTI-PADRÕES DE IA") {
+		t.Error("prompt não contém seção de anti-padrões de IA")
+	}
+	if !strings.Contains(prompt, "SEM preâmbulos artificiais de IA") {
+		t.Error("prompt não contém instrução de proibição de preâmbulos de IA")
+	}
+	if !strings.Contains(prompt, "SEM conclusões genéricas") {
+		t.Error("prompt não contém instrução de proibição de conclusões genéricas")
+	}
+	if !strings.Contains(prompt, "ELIMINAÇÃO TOTAL DE CLICHÊS") {
+		t.Error("prompt não contém instrução de eliminação de clichês")
+	}
+	if !strings.Contains(prompt, "ZERO menções a inteligência artificial") {
+		t.Error("prompt não contém regra de zero menções a IA")
+	}
 }
 
 func TestFindCourseRepoReuse(t *testing.T) {
@@ -113,6 +128,12 @@ func TestBuildBackgroundPrompt(t *testing.T) {
 	}
 	if !strings.Contains(prompt, "NÃO faça perguntas interativas") {
 		t.Error("prompt de background deve instruir a não fazer perguntas interativas")
+	}
+	if !strings.Contains(prompt, "ANTI-PADRÕES DE IA") {
+		t.Error("prompt de background deve conter seção de anti-padrões de IA")
+	}
+	if !strings.Contains(prompt, "FORMATAÇÃO NATURAL DE DOCUMENTOS") {
+		t.Error("prompt de background deve conter diretrizes de formatação de documentos")
 	}
 }
 

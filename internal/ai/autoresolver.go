@@ -62,13 +62,7 @@ Você foi invocado para resolver esta atividade 100%% de forma autônoma em segu
 	// Substitui a seção interativa de perguntas e o fechamento pela diretriz autônoma
 	const interSec = "══ INTERAÇÃO OBRIGATÓRIA: FAÇA PERGUNTAS INTERATIVAS COM OPÇÕES ══"
 	if idx := strings.Index(basePrompt, interSec); idx != -1 {
-		basePrompt = basePrompt[:idx] + bgDirective + "\n\n" + `══ DIRETRIZES DE ESTILO E QUALIDADE (MUITO IMPORTANTE) ══
-• Código e documentação limpos e profissionais, compatíveis com um aluno de graduação em TADS.
-• SEM comentários óbvios, redundantes ou condescendentes no código.
-• SEM travessões estilizados ou prolixidade desnecessária.
-• ZERO menções a inteligência artificial (NÃO diga 'gerado por IA', 'como assistente de IA', etc.).
-
-Por favor, analise as instruções da atividade e os anexos transcritos acima e implemente agora a solução completa salvando os arquivos diretamente na pasta da atividade!`
+		basePrompt = basePrompt[:idx] + bgDirective + "\n\n" + HumanStudentStyleDirectives() + "\n\n" + `Por favor, analise as instruções da atividade e os anexos transcritos acima e implemente agora a solução completa salvando os arquivos diretamente na pasta da atividade!`
 	}
 
 	return basePrompt
