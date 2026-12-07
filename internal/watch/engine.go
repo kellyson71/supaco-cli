@@ -145,7 +145,7 @@ func (e *Engine) Cycle(full bool) error {
 		fresh    []Event
 		dispatch []api.Task
 	)
-	suap, suapLabels := suapGrades(cfg)
+	suap := readSuap(cfg)
 	Mutate(func(st *State) {
 		before := st.Seq
 		if st.Auth == AuthExpired {
@@ -188,7 +188,7 @@ func (e *Engine) Cycle(full bool) error {
 				}
 			}
 		}
-		applySuapGrades(st, suap, suapLabels)
+		applySuap(st, suap)
 		st.Baselined = true
 
 		if soft == nil {

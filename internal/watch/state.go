@@ -114,6 +114,9 @@ type State struct {
 
 	// SuapGrades guarda as notas do boletim ("diário:etapa" → nota) para avisar as novas.
 	SuapGrades map[string]string `json:"suap_grades,omitempty"`
+	// SuapMsgs guarda os IDs das mensagens do SUAP já vistas (nil = ainda não leu nenhuma vez).
+	SuapMsgs     []int `json:"suap_msgs,omitempty"`
+	SuapMsgsRead bool  `json:"suap_msgs_read,omitempty"`
 }
 
 func statePath() string { return filepath.Join(config.Dir(), "watch.json") }

@@ -111,6 +111,7 @@ type Public struct {
 	Solved    []PubSolved `json:"solved"`
 	Grades    []PubGrade  `json:"grades"`
 	Events    []PubEvent  `json:"events"`
+	Week      []PubDay    `json:"week"` // horários de domingo (0) a sábado (6)
 }
 
 func ms(t time.Time) int64 {
@@ -155,6 +156,7 @@ func Snapshot() *Public {
 		LastSync: ms(st.LastSync), NextCheck: ms(st.NextCheck), Error: st.LastError,
 		Daemon: Alive(), Heartbeat: ms(st.Heartbeat),
 		Tasks: []PubTask{}, Ignored: []PubTask{}, Archived: []PubTask{}, Grades: []PubGrade{}, Events: []PubEvent{},
+		Week: schedule(cfg),
 	}
 	if !cfg.GoogleLinked() {
 		pub.Auth = AuthUnlinked

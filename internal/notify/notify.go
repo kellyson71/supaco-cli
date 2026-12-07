@@ -14,6 +14,10 @@ func Send(title, message, urgency string) error {
 	defer cancel()
 
 	if runtime.GOOS == "darwin" {
+		// o app da barra (SupacoBar) já mostra tudo que o monitor publica: não duplica
+		if exec.CommandContext(ctx, "pgrep", "-x", "SupacoBar").Run() == nil {
+			return nil
+		}
 		script := "display notification " + strconv.Quote(message) + " with title " + strconv.Quote(title)
 		if urgency == "critical" {
 			script += ` sound name "Glass"`
