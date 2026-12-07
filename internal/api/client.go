@@ -48,7 +48,8 @@ func NewClient() *Client {
 		TLSHandshakeTimeout: 8 * time.Second,
 		ForceAttemptHTTP2:   true,
 	}
-	return &Client{http: &http.Client{Transport: tr, Timeout: 20 * time.Second}}
+	// a mesma rede que derruba o TLS 1.3 do Go com o Google pode fazer isso com o SUAP
+	return &Client{http: &http.Client{Transport: WithTLSFallback(tr), Timeout: 20 * time.Second}}
 }
 
 func (c *Client) SetTokens(access, refresh string) {
@@ -83,6 +84,19 @@ func tokenExpired(token string) bool {
 		return false
 	}
 	return time.Now().Add(30*time.Second).Unix() >= claims.Exp
+}
+
+// ValidToken devolve um access token do SUAP utilizável agora (renova se estiver vencendo).
+// Serve para provar a identidade a outros serviços do supaco, como o painel pessoal.
+func (c *Client) ValidToken() (string, error) {
+	access, _ := c.tokens()
+	if tokenExpired(access) {
+		if err := c.renew(access); err != nil {
+			return "", err
+		}
+		access, _ = c.tokens()
+	}
+	return access, nil
 }
 
 func (c *Client) Login(matricula, senha string) (*TokenPair, error) {

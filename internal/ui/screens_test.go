@@ -16,6 +16,15 @@ import (
 	"github.com/kellyson71/supaco-cli/internal/data"
 )
 
+// Os testes nunca podem ler nem gravar os dados reais em ~/.config/supaco.
+func TestMain(m *testing.M) {
+	dir, _ := os.MkdirTemp("", "supaco-ui-test")
+	os.Setenv("SUPACO_DIR", dir)
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
 func sample(t *testing.T) *data.Snapshot {
 	t.Helper()
 	now := time.Now()

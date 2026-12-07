@@ -300,7 +300,17 @@ func activityRow(a activity, w int, selected bool, idx int) []string {
 		if rec := ai.GetAutoRecord(a.task.ID); rec != nil {
 			switch rec.Status {
 			case ai.StatusCompleted:
-				autoBadge = " " + pill("✓ RESOLVIDO", ToneOK)
+				switch {
+				case a.group != groupReady:
+					autoBadge = " " + pill("✓ resolvida, sem entrega/", ToneNeutral) // nada separado para entregar
+				case a.recAt.IsZero():
+					autoBadge = " " + pill("✓ PRONTA", ToneOK)
+				case !time.Now().Before(a.recAt):
+					autoBadge = " " + pill("➤ ENTREGAR", ToneWarn)
+				default:
+					// resolvida, mas espera a data recomendada: não entregar logo depois de fazer
+					autoBadge = " " + pill("✓ entregar "+shortDay(a.recAt), ToneOK)
+				}
 			case ai.StatusRunning:
 				autoBadge = " " + pill("⚙ RODANDO", ToneInfo)
 			case ai.StatusFallbackGemini:
@@ -309,6 +319,12 @@ func activityRow(a activity, w int, selected bool, idx int) []string {
 				autoBadge = " " + pill("✗ FALHOU", ToneBad)
 			}
 		}
+	}
+	switch {
+	case a.queued && autoBadge == "":
+		autoBadge = " " + pill("⏳ NA FILA", ToneNeutral)
+	case !a.startAt.IsZero() && autoBadge == "":
+		autoBadge = " " + pill("▶ começa "+shortDay(a.startAt), ToneNeutral) // enter começa agora
 	}
 	due := chip(label, t) + autoBadge
 
@@ -704,7 +720,10 @@ func t2border(t Tone) Tone {
 // ── Atividades ────────────────────────────────────────────────────────────────
 
 // ViewActivities devolve o texto e a linha onde está o item selecionado (para rolar até ele).
+// A lista vem separada por estado (pronta, falta fazer, provas, atrasadas), cada grupo por prazo;
+// as atrasadas há mais de uma semana ficam num grupo recolhido no fim.
 func ViewActivities(s *dataSnap, w, cursor int) (string, int) {
+	all := allActivities(s)
 	acts := activities(s)
 	var out []string
 	if !s.TasksLinked {
@@ -715,45 +734,61 @@ func ViewActivities(s *dataSnap, w, cursor int) (string, int) {
 	} else if s.TasksErr != nil {
 		out = append(out, card(sWarn.Render("Classroom: "+s.TasksErr.Error()), w, ToneWarn), "")
 	}
-	if len(acts) == 0 {
+	archived := 0
+	for _, a := range all {
+		if a.group == groupArchived {
+			archived++
+		}
+	}
+	if len(acts) == 0 && archived == 0 {
 		return strings.Join(append(out, empty("Nenhuma atividade pendente. 🎉")), "\n"), 0
 	}
+	if len(acts) > 0 {
+		out = append(out, activitiesSummary(all, w), "")
+	}
 
-	buckets := []struct {
-		title string
-		match func(time.Time) bool
-	}{
-		{"Atrasadas", func(d time.Time) bool { return !d.IsZero() && d.Before(dayStart(time.Now())) }},
-		{"Hoje", func(d time.Time) bool { return !d.IsZero() && sameDay(d, time.Now()) }},
-		{"Amanhã", func(d time.Time) bool { return !d.IsZero() && sameDay(d, time.Now().AddDate(0, 0, 1)) }},
-		{"Esta semana", func(d time.Time) bool { return !d.IsZero() && d.Before(dayStart(time.Now()).AddDate(0, 0, 8)) }},
-		{"Depois", func(d time.Time) bool { return !d.IsZero() }},
-		{"Sem data de entrega", func(d time.Time) bool { return d.IsZero() }},
-	}
-	placed := make([]bool, len(acts))
-	curLine := 0
-	for _, b := range buckets {
-		var rows []string
-		for i, a := range acts {
-			if placed[i] || !b.match(a.due) {
-				continue
-			}
-			placed[i] = true
-			if i == cursor {
-				curLine = len(out) + len(rows) + 1
-				if len(rows) == 0 {
-					curLine += 1
-				}
-			}
-			rows = append(rows, strings.Join(activityRow(a, w, i == cursor, i), "\n"), "")
+	// cabeçalho de cada bloco: o estado, ou a disciplina no modo "d"
+	key := func(a activity) string {
+		if ActivitiesByCourse {
+			return a.course
 		}
-		if len(rows) > 0 {
-			out = append(out, section(b.title, "", w))
-			out = append(out, rows...)
+		return groupTitles[a.group]
+	}
+	count := map[string]int{}
+	lateIn := map[string]int{}
+	for _, a := range acts {
+		count[key(a)]++
+		if a.late {
+			lateIn[key(a)]++
 		}
 	}
+	last := "\x00"
+	for i, a := range acts {
+		if k := key(a); k != last {
+			last = k
+			detail := fmt.Sprint(count[k])
+			switch {
+			case ActivitiesByCourse && lateIn[k] > 0:
+				detail += " · " + plural(lateIn[k], "atrasada", "atrasadas")
+			case !ActivitiesByCourse && a.group == groupArchived:
+				detail += " · atrasadas há mais de 7 dias · i mantém na lista · A recolhe"
+			}
+			title := k
+			if title == "" {
+				title = "Sem disciplina"
+			}
+			out = append(out, section(title, detail, w))
+		}
+		out = append(out, strings.Join(activityRow(a, w, i == cursor, i), "\n"), "")
+	}
+	if archived > 0 && !ShowArchived {
+		out = append(out, "  "+sFaint.Render(truncate(fmt.Sprintf("▸ %s (atrasadas há mais de 7 dias) · A mostra",
+			plural(archived, "arquivada", "arquivadas")), w-2)), "")
+	}
+	out = append(out, activitiesFooter(w)...)
 	text := strings.Join(out, "\n")
 	// linha real do cursor: procura o marcador
+	curLine := 0
 	for i, l := range strings.Split(text, "\n") {
 		if strings.Contains(l, "▌") {
 			curLine = i
@@ -761,6 +796,41 @@ func ViewActivities(s *dataSnap, w, cursor int) (string, int) {
 		}
 	}
 	return text, curLine
+}
+
+// activitiesSummary: uma linha com o que importa antes da lista (prontas, para hoje, atrasadas).
+func activitiesSummary(all []activity, w int) string {
+	var ready, todo, soon, late int
+	limit := time.Now().Add(24 * time.Hour)
+	for _, a := range all {
+		switch a.group {
+		case groupReady:
+			ready++
+		case groupTodo:
+			todo++
+		case groupLate:
+			late++
+		}
+		if a.kind == kindTask && a.group != groupArchived && !a.due.IsZero() && a.due.After(time.Now()) && a.due.Before(limit) {
+			soon++
+		}
+	}
+	parts := []string{}
+	if ready > 0 {
+		parts = append(parts, chip("✓ "+plural(ready, "pronta", "prontas"), ToneOK))
+	}
+	parts = append(parts, chip(fmt.Sprintf("○ %d a fazer", todo), ToneInfo))
+	if soon > 0 {
+		parts = append(parts, chip(fmt.Sprintf("⏰ %d em 24 h", soon), ToneWarn))
+	}
+	if late > 0 {
+		parts = append(parts, chip("! "+plural(late, "atrasada", "atrasadas"), ToneBad))
+	}
+	line := "  " + strings.Join(parts, " ")
+	if lipgloss.Width(line) > w {
+		line = truncate(line, w)
+	}
+	return line
 }
 
 func sameDay(a, b time.Time) bool {
@@ -907,4 +977,43 @@ func partialsLine(d api.Diary, w int) string {
 func classPassed(c classEntry, now time.Time) bool {
 	st, _ := c.state(now)
 	return st != classLater
+}
+
+func shortDay(t time.Time) string {
+	if sameDay(t, time.Now()) {
+		return "hoje"
+	}
+	if sameDay(t, time.Now().AddDate(0, 0, 1)) {
+		return "amanhã"
+	}
+	return ptWeekdayShort[t.Weekday()] + " " + t.Format("02/01")
+}
+
+// activitiesFooter: devolvidas recentemente (com nota) e quantas estão ignoradas.
+func activitiesFooter(w int) []string {
+	var out []string
+	if back := returnedRecently(); len(back) > 0 {
+		out = append(out, section("Devolvidas", "últimas 2 semanas", w))
+		for _, it := range back {
+			grade := sDim.Render("devolvida sem nota")
+			if it.Grade != nil {
+				g := gradeStr(*it.Grade)
+				tone := ToneOK
+				if it.MaxPoints > 0 {
+					g += "/" + gradeStr(it.MaxPoints)
+					if *it.Grade/it.MaxPoints < 0.6 {
+						tone = ToneWarn
+					}
+				}
+				grade = chip("★ "+g, tone)
+			}
+			line := "  " + sText.Render(truncate(it.Title, w-30)) + "  " + grade
+			out = append(out, line, "    "+sFaint.Render(truncate(it.Course+" · "+ago(it.Handled), w-6)))
+		}
+		out = append(out, "")
+	}
+	if n := ignoredCount(); n > 0 {
+		out = append(out, sFaint.Render(truncate(fmt.Sprintf("%s fora da lista · supaco vigiar restaurar <id>", plural(n, "atividade ignorada", "atividades ignoradas")), w)))
+	}
+	return out
 }

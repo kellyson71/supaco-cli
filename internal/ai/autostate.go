@@ -25,14 +25,14 @@ const (
 )
 
 type AutoTaskRecord struct {
-	TaskID     string             `json:"task_id"`
-	Title      string             `json:"title"`
-	Course     string             `json:"course"`
-	Description string            `json:"description,omitempty"`
-	Due         time.Time         `json:"due,omitempty"`
-	Link        string            `json:"link,omitempty"`
-	Late        bool              `json:"late,omitempty"`
-	Professor   string            `json:"professor,omitempty"`
+	TaskID      string             `json:"task_id"`
+	Title       string             `json:"title"`
+	Course      string             `json:"course"`
+	Description string             `json:"description,omitempty"`
+	Due         time.Time          `json:"due,omitempty"`
+	Link        string             `json:"link,omitempty"`
+	Late        bool               `json:"late,omitempty"`
+	Professor   string             `json:"professor,omitempty"`
 	Materials   []api.TaskMaterial `json:"materials,omitempty"`
 	RepoDir     string             `json:"repo_dir"`
 	Folder      string             `json:"folder"`
@@ -43,6 +43,35 @@ type AutoTaskRecord struct {
 	LogFile     string             `json:"log_file"`
 	PID         int                `json:"pid,omitempty"`
 	Error       string             `json:"error,omitempty"`
+	// SessionID é a conversa do Claude Code em que a atividade foi feita: dá para retomá-la.
+	SessionID string `json:"session_id,omitempty"`
+	// Interactive: resolvida num terminal, com a pessoa junto, e não pelo worker.
+	Interactive bool `json:"interactive,omitempty"`
+	// Phase e Step contam o que o worker faz agora (anexos, IA, passo do agente).
+	Phase string `json:"phase,omitempty"`
+	Step  string `json:"step,omitempty"`
+	// Review é o parecer do revisor (o "professor" sem contexto) na última rodada.
+	Review *Review `json:"review,omitempty"`
+	// BgID é a sessão em segundo plano do Claude (`claude attach <id>` abre). Waiting: ela parou
+	// esperando resposta da pessoa; Asked são as perguntas que fez.
+	BgID    string          `json:"bg_id,omitempty"`
+	Waiting bool            `json:"waiting,omitempty"`
+	Asked   []AskedQuestion `json:"asked,omitempty"`
+}
+
+// Active diz se a resolução ainda está rodando (na IA principal ou no fallback).
+func (r *AutoTaskRecord) Active() bool {
+	return r != nil && (r.Status == StatusRunning || r.Status == StatusFallbackGemini) && r.FinishedAt.IsZero()
+}
+
+// Hook avisa quem publica o estado (ilha, monitor) a cada mudança de um registro.
+// event: "" para progresso, ou "started", "fallback", "done", "failed".
+var Hook func(event string, rec *AutoTaskRecord)
+
+func fire(event string, rec *AutoTaskRecord) {
+	if Hook != nil {
+		Hook(event, rec)
+	}
 }
 
 type AutoState struct {
@@ -74,19 +103,70 @@ func loadAutoState() *AutoState {
 	return state
 }
 
-func SaveAutoRecord(rec *AutoTaskRecord) error {
-	autoMu.Lock()
-	defer autoMu.Unlock()
-
-	state := loadAutoState()
-	state.Tasks[rec.TaskID] = rec
-
+func saveAutoState(state *AutoState) error {
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
 	}
-	_ = os.MkdirAll(config.Dir(), 0755)
-	return os.WriteFile(autoStatePath(), data, 0644)
+	return config.WriteFileAtomic(autoStatePath(), data, 0644)
+}
+
+// SaveAutoRecord relê o arquivo sob trava antes de gravar: monitor e workers são processos separados.
+func SaveAutoRecord(rec *AutoTaskRecord) error {
+	autoMu.Lock()
+	defer autoMu.Unlock()
+	defer config.Lock("autotasks")()
+
+	state := loadAutoState()
+	state.Tasks[rec.TaskID] = rec
+	return saveAutoState(state)
+}
+
+// ReapStale marca como falha as resoluções cujo processo morreu sem avisar (queda, reboot).
+func ReapStale() (changed bool) {
+	autoMu.Lock()
+	defer autoMu.Unlock()
+	defer config.Lock("autotasks")()
+
+	state := loadAutoState()
+	for _, rec := range state.Tasks {
+		if !rec.Active() {
+			continue
+		}
+		if rec.PID > 0 && syscall.Kill(rec.PID, 0) == nil {
+			continue
+		}
+		// sem PID ainda: o worker acabou de ser criado e vai assumir o registro
+		if rec.PID <= 0 && time.Since(rec.StartedAt) < 2*time.Minute {
+			continue
+		}
+		rec.Status, rec.PID, rec.Phase, rec.Step = StatusFailed, 0, "", ""
+		rec.Error = "o processo foi interrompido"
+		rec.FinishedAt = time.Now()
+		changed = true
+	}
+	if changed {
+		_ = saveAutoState(state)
+	}
+	return changed
+}
+
+// DropBaseline remove os registros "baseline" de versões antigas (o monitor agora guarda isso no próprio estado).
+func DropBaseline() {
+	autoMu.Lock()
+	defer autoMu.Unlock()
+	defer config.Lock("autotasks")()
+
+	state := loadAutoState()
+	n := len(state.Tasks)
+	for id, rec := range state.Tasks {
+		if rec.ToolUsed == "baseline" {
+			delete(state.Tasks, id)
+		}
+	}
+	if len(state.Tasks) != n {
+		_ = saveAutoState(state)
+	}
 }
 
 func GetAutoRecord(taskID string) *AutoTaskRecord {
@@ -110,17 +190,6 @@ func ListAutoRecords() []*AutoTaskRecord {
 	return list
 }
 
-func IsTaskDoneOrRunning(taskID string) bool {
-	autoMu.Lock()
-	defer autoMu.Unlock()
-	state := loadAutoState()
-	rec, ok := state.Tasks[taskID]
-	if !ok {
-		return false
-	}
-	return rec.Status == StatusRunning || rec.Status == StatusCompleted || rec.Status == StatusFallbackGemini
-}
-
 func ClearAutoRecords() error {
 	autoMu.Lock()
 	defer autoMu.Unlock()
@@ -140,7 +209,7 @@ func StopAutoTask(taskID string) error {
 	if rec == nil {
 		return fmt.Errorf("atividade não encontrada")
 	}
-	if rec.Status != StatusRunning {
+	if !rec.Active() {
 		return fmt.Errorf("atividade não está em andamento")
 	}
 	if rec.PID <= 0 {
@@ -150,6 +219,8 @@ func StopAutoTask(taskID string) error {
 	if err != nil {
 		return fmt.Errorf("processo não encontrado: %v", err)
 	}
+	// a sessão do Claude em segundo plano não é filha do worker: para ela à parte
+	StopBgSession(rec)
 	// Mata o processo inteiro (grupo de processos do worker)
 	pid := rec.PID
 	_ = syscall.Kill(-pid, syscall.SIGTERM)
@@ -161,56 +232,22 @@ func StopAutoTask(taskID string) error {
 	}
 	rec.Status = StatusFailed
 	rec.Error = "interrompida pelo usuário"
-	rec.PID = 0
+	rec.PID, rec.Phase, rec.Step = 0, "", ""
+	rec.Waiting, rec.Asked = false, nil
+	rec.FinishedAt = time.Now()
 	_ = SaveAutoRecord(rec)
-	return nil
-}
-
-// RetryAutoTask reinicia uma tarefa que falhou (ou foi interrompida).
-func RetryAutoTask(taskID, googleToken string, onStatus func(string)) error {
-	rec := GetAutoRecord(taskID)
-	if rec == nil {
-		return fmt.Errorf("atividade não encontrada")
-	}
-	if rec.Status == StatusRunning {
-		return fmt.Errorf("atividade já está em andamento")
-	}
-	// Reconstrói a api.Task a partir do record salvo
-	task := api.Task{
-		ID:          rec.TaskID,
-		Title:       rec.Title,
-		Course:      rec.Course,
-		Description: rec.Description,
-		Due:         rec.Due,
-		Link:        rec.Link,
-		Late:        rec.Late,
-		Professor:   rec.Professor,
-		Materials:   rec.Materials,
-	}
-	rec.Status = StatusRunning
-	rec.FinishedAt = time.Time{}
-	rec.Error = ""
-	rec.StartedAt = time.Now()
-	_ = SaveAutoRecord(rec)
-
-	go func() {
-		tool := ToolClaude
-		if rec.ToolUsed != "" {
-			tool = Tool(rec.ToolUsed)
-		}
-		_, _ = ResolveInBackground(task, googleToken, tool, os.Getpid(), onStatus)
-	}()
+	fire("", rec)
 	return nil
 }
 
 // ── Estatísticas ──────────────────────────────────────────────────────────────
 
 type AutoStats struct {
-	Total      int
-	Completed  int
-	Failed     int
-	Running    int
-	Fallback   int
+	Total       int
+	Completed   int
+	Failed      int
+	Running     int
+	Fallback    int
 	SuccessRate float64
 	ClaudeCount int
 	AgyCount    int
@@ -285,30 +322,3 @@ func ComputeAutoStats() *AutoStats {
 
 	return s
 }
-
-func MarkBaseline(tasks []api.Task) error {
-	autoMu.Lock()
-	defer autoMu.Unlock()
-
-	state := loadAutoState()
-	for _, t := range tasks {
-		if _, ok := state.Tasks[t.ID]; !ok {
-			state.Tasks[t.ID] = &AutoTaskRecord{
-				TaskID:    t.ID,
-				Title:     t.Title,
-				Course:    t.Course,
-				Status:    StatusCompleted,
-				ToolUsed:  "baseline",
-				StartedAt: time.Now(),
-			}
-		}
-	}
-
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return err
-	}
-	_ = os.MkdirAll(config.Dir(), 0755)
-	return os.WriteFile(autoStatePath(), data, 0644)
-}
-

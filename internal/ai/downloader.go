@@ -234,10 +234,13 @@ func DownloadTaskMaterials(t api.Task, targetDir, googleToken string) []Download
 		return nil
 	}
 
-	anexosDir := filepath.Join(targetDir, "anexos")
+	anexosDir := filepath.Join(targetDir, HiddenDir, "anexos") // fora do que vai para o GitHub
+	if info, err := os.Stat(filepath.Join(targetDir, DeliverDir)); err == nil && info.IsDir() {
+		anexosDir = filepath.Join(targetDir, "anexos") // modelo antigo
+	}
 	_ = os.MkdirAll(anexosDir, 0755)
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := api.NewGoogleClient(30 * time.Second)
 	var results []DownloadResult
 
 	for _, m := range t.Materials {

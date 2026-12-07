@@ -176,3 +176,32 @@ func TestMessageShapes(t *testing.T) {
 		t.Errorf("%+v %+v", a.Results[0], b.Results[0])
 	}
 }
+
+func TestClassifyWork(t *testing.T) {
+	form := []TaskMaterial{{Title: "Quiz", URL: "https://docs.google.com/forms/d/x", Kind: "form"}}
+	cases := []struct {
+		workType, title, desc string
+		mats                  []TaskMaterial
+		want                  WorkKind
+	}{
+		{"SHORT_ANSWER_QUESTION", "Implemente em SQL", "", nil, KindQuestion},
+		{"MULTIPLE_CHOICE_QUESTION", "Qual a saída?", "", nil, KindChoice},
+		{"ASSIGNMENT", "Avaliação 1", "", form, KindQuiz},
+		{"ASSIGNMENT", "CREATE e ALTER TABLES", "", nil, KindCode},
+		{"ASSIGNMENT", "Atividade Introdução ao Django", "", nil, KindCode},
+		{"ASSIGNMENT", "Seminário de redes", "entregue o código", nil, KindSlides},
+		{"ASSIGNMENT", "Envio de proposta", "depois haverá apresentação", nil, KindDoc}, // o título manda
+		{"ASSIGNMENT", "Entrega 2", "Enviar o relatório em PDF", nil, KindDoc},
+		{"ASSIGNMENT", "Entrega 3", "", nil, KindTask},
+	}
+	for _, c := range cases {
+		if got := ClassifyWork(c.workType, c.title, c.desc, c.mats); got != c.want {
+			t.Errorf("%q: %s, esperado %s", c.title, got, c.want)
+		}
+	}
+	for kind, auto := range map[WorkKind]bool{KindCode: true, KindDoc: true, KindTask: true, KindQuiz: false, KindQuestion: false, KindChoice: false, KindSlides: false} {
+		if kind.Auto() != auto {
+			t.Errorf("%s.Auto() = %v", kind, kind.Auto())
+		}
+	}
+}

@@ -1,0 +1,47 @@
+#compdef supaco
+# zsh completion for supaco — https://github.com/kellyson71/supaco-cli
+
+_supaco() {
+    local -a cmds
+    cmds=(
+        'hoje:Aulas de hoje'
+        'semana:Grade da semana'
+        'faltar:Posso faltar? Veredito das próximas aulas'
+        'faltas:Frequência e limite de faltas'
+        'horario:Ajustes de horário (aulas que mudaram de dia)'
+        'modo:Modo zueira ou sério'
+        'notas:Notas e médias do semestre'
+        'atividades:Tarefas do Classroom e avaliações do SUAP'
+        'resolver:Resolve atividade do Classroom com IA'
+        'vigiar:Monitor do Classroom e resolução em segundo plano'
+        'entregar:Confere, anexa e entrega a atividade no Classroom'
+        'notificar:Alertas de prazos e faltas no desktop'
+        'barra:Resumo para waybar/tmux'
+        'status:Resumo geral'
+        'perfil:Perfil acadêmico e progresso do curso'
+        'msgs:Mensagens não lidas'
+        'google:Conectar o Google Classroom'
+        'doc:Gera o PDF de respostas no modelo padrão'
+        'ilha:Vistas da Dynamic Island (Quickshell)'
+        'limpar-cache:Apagar dados salvos'
+        'logout:Remover sessão e cache'
+        'version:Mostrar a versão'
+        'help:Mostrar ajuda'
+    )
+    if (( CURRENT == 2 )); then
+        _describe 'comando' cmds
+        return
+    fi
+    case "${words[2]}" in
+        horario)  _values 'ação' confirmar ignorar aplicar hora ;;
+        modo)     _values 'modo' zueira serio ;;
+        vigiar)   _values 'subcomando' sync agora retomar ignorar restaurar adiar abrir classroom terminal nemo live status stats stop retry logs config service help ;;
+        entregar) _values 'opção' script --enviar ;;
+        barra)    _values 'formato' --texto --json ;;
+        google)   _values 'subcomando' login status logout config ;;
+        ilha)     _values 'subcomando' install uninstall ;;
+        hoje|semana|faltar|faltas|notas|atividades|status|perfil|msgs) _values 'opção' -r ;;
+    esac
+}
+
+_supaco "$@"

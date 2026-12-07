@@ -5,7 +5,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kellyson71/supaco-cli/internal/ai"
 	"github.com/kellyson71/supaco-cli/internal/api"
+	"github.com/kellyson71/supaco-cli/internal/config"
+	"github.com/kellyson71/supaco-cli/internal/watch"
 )
 
 // classEntry é uma aula de uma disciplina num dia da semana.
@@ -92,7 +95,37 @@ type activity struct {
 	description string
 	materials   []api.TaskMaterial
 	task        *api.Task
+	// Monitor: aguardando vaga para a IA resolver, e a data recomendada para entregar.
+	queued  bool
+	startAt time.Time // ainda não começou: quando o monitor começa sozinho
+	recAt   time.Time
+	group   activityGroup
 }
+
+// activityGroup é o estado que separa a aba Atividades; a ordem das constantes é a da tela.
+type activityGroup int
+
+const (
+	groupReady    activityGroup = iota // a IA terminou e há o que entregar
+	groupTodo                          // ainda no prazo (ou sem prazo), falta fazer
+	groupExam                          // avaliação marcada no SUAP
+	groupLate                          // passou do prazo há até uma semana
+	groupArchived                      // atrasada há mais de uma semana, sem nada pronto
+)
+
+var groupTitles = map[activityGroup]string{
+	groupReady:    "Pronta para entregar",
+	groupTodo:     "Falta fazer",
+	groupExam:     "Provas e avaliações",
+	groupLate:     "Atrasadas",
+	groupArchived: "Arquivadas",
+}
+
+// ActivitiesByCourse agrupa a aba Atividades por disciplina em vez de por estado (tecla d).
+var ActivitiesByCourse bool
+
+// ShowArchived abre o grupo "Arquivadas" (tecla A); fechado, elas nem entram na navegação.
+var ShowArchived bool
 
 func normClassText(s string) string {
 	var b strings.Builder
@@ -201,14 +234,79 @@ func diaryProf(d api.Diary) string {
 	return strings.Join(names, ", ")
 }
 
+// activities devolve a lista da aba na ordem da tela, sem as arquivadas se o grupo está fechado.
 func activities(s *dataSnap) []activity {
+	all := allActivities(s)
+	if ShowArchived {
+		return all
+	}
+	out := all[:0:0]
+	for _, a := range all {
+		if a.group != groupArchived {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func allActivities(s *dataSnap) []activity {
 	var out []activity
-	for i := range s.Tasks {
-		t := &s.Tasks[i]
+	now := time.Now()
+	wst := watch.Load()
+	runs := map[string]*ai.AutoTaskRecord{}
+	for _, rec := range ai.ListAutoRecords() {
+		runs[rec.TaskID] = rec
+	}
+	cfg := loadCfg()
+	// O monitor sabe o estado atual (entregue, prazo mudou); o cache do painel pode ter dias.
+	tasks := s.Tasks
+	if len(wst.Tasks) > 0 {
+		tasks = nil
+		for _, it := range wst.Pending() {
+			t := it.Task
+			t.Late = !t.Due.IsZero() && t.Due.Before(now)
+			tasks = append(tasks, t)
+		}
+	}
+	for i := range tasks {
+		t := &tasks[i]
+		it := wst.Tasks[t.ID]
+		if it != nil && it.Ignored {
+			continue // "vigiar ignorar": não vai entregar
+		}
 		if t.Professor == "" {
 			t.Professor = FindCourseProfessor(t.Course, s.Diaries)
 		}
+		var recAt time.Time
+		rec := runs[t.ID]
+		if rec != nil && rec.Status == ai.StatusCompleted && !t.Due.IsZero() {
+			posted := t.Created
+			if posted.IsZero() && it != nil {
+				posted = it.FirstSeen
+			}
+			recAt = watch.RecommendedAt(posted, t.Due, rec.FinishedAt)
+		}
+		auto := rec == nil && it != nil && !it.Baseline && t.Kind.Auto() && cfg.IsAutoResolve() && !cfg.ShouldIgnoreCourse(t.Course)
+		var startAt time.Time
+		if auto {
+			startAt = watch.StartAt(it)
+		}
+		queued := auto && !now.Before(startAt)
+		hasReady := watch.Ready(rec)
+		group := groupTodo
+		switch {
+		case it != nil && it.Archived(now): // sem o monitor não há como restaurar: fica em Atrasadas
+			group = groupArchived
+		case hasReady:
+			group = groupReady
+		case !t.Due.IsZero() && t.Due.Before(now):
+			group = groupLate
+		}
 		out = append(out, activity{
+			startAt:     startAt,
+			group:       group,
+			queued:      queued,
+			recAt:       recAt,
 			kind:        kindTask,
 			title:       t.Title,
 			course:      t.Course,
@@ -237,6 +335,7 @@ func activities(s *dataSnap) []activity {
 		courseClean := api.CleanName(e.Diario)
 		prof := FindCourseProfessor(courseClean, s.Diaries)
 		out = append(out, activity{
+			group:     groupExam,
 			kind:      kindExam,
 			title:     title,
 			course:    courseClean,
@@ -245,10 +344,44 @@ func activities(s *dataSnap) []activity {
 		})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
+		if ActivitiesByCourse {
+			if ci, cj := normClassText(out[i].course), normClassText(out[j].course); ci != cj {
+				return ci < cj
+			}
+		}
+		if out[i].group != out[j].group {
+			return out[i].group < out[j].group
+		}
 		if out[i].due.IsZero() != out[j].due.IsZero() {
 			return !out[i].due.IsZero()
 		}
 		return out[i].due.Before(out[j].due)
 	})
+	return out
+}
+
+func loadCfg() *config.Config {
+	cfg, _ := config.Load()
+	return cfg
+}
+
+// ignoredCount conta as atividades que a pessoa mandou ignorar (ficam fora da lista).
+func ignoredCount() int { return len(watch.Load().Ignored()) }
+
+// returnedRecently: atividades devolvidas ou com nota nas últimas duas semanas.
+func returnedRecently() []*watch.Item {
+	var out []*watch.Item
+	for _, it := range watch.Load().Tasks {
+		if it.Handled.IsZero() || time.Since(it.Handled) > 14*24*time.Hour {
+			continue
+		}
+		if it.Grade != nil || it.State == api.StateReturned {
+			out = append(out, it)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Handled.After(out[j].Handled) })
+	if len(out) > 6 {
+		out = out[:6]
+	}
 	return out
 }

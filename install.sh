@@ -100,23 +100,28 @@ mkdir -p "$INSTALL_DIR"
 mv "$TMPDIR_WORK/$BINARY" "$INSTALL_DIR/$BINARY"
 success "Instalado em ${INSTALL_DIR}/${BINARY}"
 
-# ── Instala completions fish ─────────────────────────────
-FISH_COMPLETIONS_DIR="$HOME/.config/fish/completions"
-SRC_COMPLETIONS=""
-
-if command -v fish &>/dev/null && [ -d "$FISH_COMPLETIONS_DIR" ]; then
-  # tenta pegar do clone se existir, senão baixa
-  if [ -f "$TMPDIR_WORK/src/completions/${BINARY}.fish" ]; then
-    SRC_COMPLETIONS="$TMPDIR_WORK/src/completions/${BINARY}.fish"
-  else
-    curl -fsSL "https://raw.githubusercontent.com/${REPO}/main/completions/${BINARY}.fish" \
-      -o "$TMPDIR_WORK/${BINARY}.fish" 2>/dev/null && SRC_COMPLETIONS="$TMPDIR_WORK/${BINARY}.fish"
+# ── Instala completions (fish, bash, zsh) ────────────────
+get_completion() { # $1 = arquivo em completions/
+  if [ -f "$TMPDIR_WORK/src/completions/$1" ]; then
+    echo "$TMPDIR_WORK/src/completions/$1"
+  elif curl -fsSL "https://raw.githubusercontent.com/${REPO}/main/completions/$1" -o "$TMPDIR_WORK/$1" 2>/dev/null; then
+    echo "$TMPDIR_WORK/$1"
   fi
-  if [ -n "$SRC_COMPLETIONS" ]; then
-    cp "$SRC_COMPLETIONS" "$FISH_COMPLETIONS_DIR/${BINARY}.fish"
-    success "Fish completions instalados."
-  fi
+}
+if command -v fish &>/dev/null; then
+  src="$(get_completion supaco.fish)"
+  [ -n "$src" ] && mkdir -p "$HOME/.config/fish/completions" && cp "$src" "$HOME/.config/fish/completions/supaco.fish" && success "Completions do fish instalados."
 fi
+if command -v bash &>/dev/null; then
+  src="$(get_completion supaco.bash)"
+  [ -n "$src" ] && mkdir -p "$HOME/.local/share/bash-completion/completions" && cp "$src" "$HOME/.local/share/bash-completion/completions/supaco" && success "Completions do bash instalados."
+fi
+if command -v zsh &>/dev/null; then
+  src="$(get_completion _supaco)"
+  [ -n "$src" ] && mkdir -p "$HOME/.local/share/zsh/site-functions" && cp "$src" "$HOME/.local/share/zsh/site-functions/_supaco" \
+    && success "Completions do zsh instalados (adicione ~/.local/share/zsh/site-functions ao fpath)."
+fi
+
 
 # ── Verifica PATH ────────────────────────────────────────
 echo ""

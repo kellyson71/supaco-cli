@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Supaco</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">supaco</div>
+  <nav class="tabs" id="tabs">
+    <button data-tab="atividades">Atividades</button>
+    <button data-tab="revisor">Revisor</button>
+    <button data-tab="ajustes">Ajustes</button>
+  </nav>
+  <div class="top-right" id="status"></div>
+  <button class="win-close" data-act="close-window" title="Fechar a janela" aria-label="Fechar a janela"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+</header>
+<div class="body">
+  <aside class="side" id="side"></aside>
+  <main class="main" id="main"></main>
+</div>
+<div class="toasts" id="toasts"></div>
+<input type="file" id="pick-files" multiple hidden>
+<input type="file" id="pick-folder" webkitdirectory hidden>
+<script src="app.js"></script>
+</body>
+</html>

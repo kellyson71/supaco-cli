@@ -1,0 +1,43 @@
+# GoReleaser: `git tag vX.Y.Z && git push --tags` dispara .github/workflows/release.yml.
+# Os binários saem soltos (supaco_linux_amd64…), que é o nome que o install.sh baixa.
+version: 2
+project_name: supaco
+
+before:
+  hooks:
+    - go test -mod=vendor ./...
+
+builds:
+  - id: supaco
+    binary: supaco
+    main: .
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+      - -mod=vendor
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+
+archives:
+  - id: bin
+    formats: [binary]
+    name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: checksums.txt
+
+release:
+  extra_files:
+    - glob: ./completions/supaco.fish
+    - glob: ./completions/supaco.bash
+    - glob: ./completions/_supaco
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^chore"
+      - "^docs"

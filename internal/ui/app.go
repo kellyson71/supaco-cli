@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +18,7 @@ import (
 	"github.com/kellyson71/supaco-cli/internal/cache"
 	"github.com/kellyson71/supaco-cli/internal/config"
 	"github.com/kellyson71/supaco-cli/internal/data"
+	"github.com/kellyson71/supaco-cli/internal/watch"
 )
 
 type screen int
@@ -376,11 +376,46 @@ func (a *App) updateMain(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if a.tab == tabActivities && a.moveCursor(1) {
 				return a, nil
 			}
+		case "d":
+			if a.tab == tabActivities {
+				ActivitiesByCourse = !ActivitiesByCourse
+				a.cursor = 0
+				a.render(true)
+				return a, nil
+			}
+		case "A":
+			if a.tab == tabActivities {
+				ShowArchived = !ShowArchived
+				if n := len(activities(a.snap)); a.cursor >= n {
+					a.cursor = max(0, n-1)
+				}
+				a.render(false)
+				return a, nil
+			}
+		case "i":
+			if a.tab == tabActivities {
+				acts := activities(a.snap)
+				if a.cursor < len(acts) && acts[a.cursor].task != nil {
+					t := acts[a.cursor].task
+					if acts[a.cursor].group == groupArchived {
+						// arquivada: "i" aqui é o contrário, mantém na lista principal
+						if watch.SetIgnored(t.ID, false) {
+							a.status = "De volta à lista: " + truncate(t.Title, 40)
+						}
+					} else if watch.SetIgnored(t.ID, true) {
+						a.status = "Ignorada: " + truncate(t.Title, 40) + " (supaco vigiar restaurar " + t.ID + ")"
+					} else {
+						a.status = "O monitor ainda não conhece esta atividade: rode supaco vigiar sync"
+					}
+					a.render(false)
+				}
+				return a, nil
+			}
 		case "o":
 			if a.tab == tabActivities {
 				acts := activities(a.snap)
 				if a.cursor < len(acts) && acts[a.cursor].link != "" {
-					openURL(acts[a.cursor].link)
+					_ = ai.OpenClassroom(a.cfg, acts[a.cursor].link)
 					a.status = "Abrindo no navegador…"
 				}
 				return a, nil
@@ -425,16 +460,14 @@ func (a *App) updateMain(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if a.tab == tabActivities {
 				acts := activities(a.snap)
 				if a.cursor < len(acts) && acts[a.cursor].task != nil {
-					tool := ai.ToolAgy
-					if a.cfg != nil && a.cfg.DefaultAI != "" {
-						tool = ai.Tool(a.cfg.DefaultAI)
-					}
-					cmd, _, err := ai.BuildCmd(tool, *acts[a.cursor].task)
+					// a resolução entra no histórico com a sessão do Claude, para poder ser retomada
+					cmd, done, err := ai.InteractiveCmd(ai.Tool(a.cfg.DefaultTool()), *acts[a.cursor].task)
 					if err == nil {
 						cmd.Stdin = os.Stdin
 						cmd.Stdout = os.Stdout
 						cmd.Stderr = os.Stderr
 						return a, tea.ExecProcess(cmd, func(err error) tea.Msg {
+							done(err)
 							return agentFinishedMsg{err}
 						})
 					}
@@ -503,19 +536,6 @@ func (a *App) moveCursor(d int) bool {
 	a.cursor = (a.cursor + d + n) % n
 	a.render(false)
 	return true
-}
-
-func openURL(u string) {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = exec.Command("open", u)
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
-	default:
-		cmd = exec.Command("xdg-open", u)
-	}
-	_ = cmd.Start()
 }
 
 // ── Layout e conteúdo ─────────────────────────────────────────────────────────
@@ -711,7 +731,7 @@ func urgentActivities(s *data.Snapshot) int {
 	n := 0
 	limit := time.Now().Add(48 * time.Hour)
 	for _, ac := range activities(s) {
-		if ac.kind == kindTask && !ac.due.IsZero() && ac.due.Before(limit) {
+		if ac.kind == kindTask && ac.group != groupArchived && !ac.due.IsZero() && ac.due.Before(limit) {
 			n++
 		}
 	}
@@ -722,7 +742,7 @@ func (a *App) footer() string {
 	hints := "←→ abas · ↑↓ rolar · r atualizar · z zueira · q sair"
 	switch a.tab {
 	case tabActivities:
-		hints = "←→ abas · ↑↓ sel · enter resolver · v auto-resolver (2º plano) · V painel vigiar · o navegador · q sair"
+		hints = "←→ abas · ↑↓ sel · enter resolver · v 2º plano · V vigiar · o Classroom · d estado/disciplina · i ignorar · A arquivadas · q sair"
 	case tabWeek:
 		if a.snap != nil && len(a.snap.Adjustments) > 0 {
 			hints = "←→ abas · [ ] escolher ajuste · c está certo · +/− hora · x desfazer · q sair"
@@ -730,7 +750,7 @@ func (a *App) footer() string {
 	case tabSkip:
 		hints = "←→ abas · ↑↓ rolar · m outra frase · z zueira on/off · r atualizar · q sair"
 	}
-	left := sFaint.Render(hints)
+	left := sFaint.Render(truncate(hints, max(10, a.width-3)))
 
 	var right string
 	switch {

@@ -44,7 +44,7 @@ func New(cfg *config.Config) *Service {
 	s.Client.SetTokens(cfg.AccessToken, cfg.RefreshToken)
 	s.Client.OnRefresh = func(access, refresh string) {
 		cfg.AccessToken, cfg.RefreshToken = access, refresh
-		cfg.Save()
+		config.Update(func(c *config.Config) { c.AccessToken, c.RefreshToken = access, refresh })
 	}
 	s.Client.Reauth = func() (*api.TokenPair, error) {
 		if cfg.Matricula == "" || cfg.Senha == "" {
@@ -59,7 +59,13 @@ func New(cfg *config.Config) *Service {
 		})
 		s.Classroom.OnToken = func(t api.GoogleToken) {
 			cfg.GoogleAccess, cfg.GoogleRefresh, cfg.GoogleExpiry = t.Access, t.Refresh, t.Expiry
-			cfg.Save()
+			config.Update(func(c *config.Config) {
+				c.GoogleAccess, c.GoogleRefresh, c.GoogleExpiry = t.Access, t.Refresh, t.Expiry
+			})
+		}
+		s.Classroom.Reload = func() api.GoogleToken {
+			disk, _ := config.Load()
+			return api.GoogleToken{Access: disk.GoogleAccess, Refresh: disk.GoogleRefresh, Expiry: disk.GoogleExpiry}
 		}
 	}
 	return s

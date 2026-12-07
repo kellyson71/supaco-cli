@@ -8,7 +8,7 @@ import (
 	"github.com/kellyson71/supaco-cli/internal/notify"
 )
 
-// SendNotification envia uma notificação nativa para o desktop Linux via notify-send
+// SendNotification envia uma notificação nativa de desktop (Linux ou macOS)
 func SendNotification(title, message, urgency string) error {
 	return notify.Send(title, message, urgency)
 }

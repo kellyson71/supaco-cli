@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,7 +29,15 @@ const (
 	googleScopes   = "https://www.googleapis.com/auth/classroom.courses.readonly https://www.googleapis.com/auth/classroom.coursework.me.readonly https://www.googleapis.com/auth/classroom.student-submissions.me.readonly https://www.googleapis.com/auth/classroom.rosters.readonly https://www.googleapis.com/auth/drive.readonly"
 )
 
-var ErrClassroomAuth = errors.New("reconecte o Google Classroom: supaco google login")
+var (
+	// ErrClassroomAuth é a única falha que encerra a sessão: o Google recusou o refresh token.
+	ErrGoogleOffline = errors.New("sem conexão com o Google")
+	ErrClassroomAuth = errors.New("reconecte o Google Classroom: supaco google login")
+	// ErrClassroomDenied vale só para a turma consultada (a escola pode bloquear a API nela).
+	ErrClassroomDenied = errors.New("o Classroom negou acesso a esta turma")
+	// ErrClassroomBusy é passageiro: limite de requisições ou instabilidade do Google.
+	ErrClassroomBusy = errors.New("o Classroom está limitando as requisições")
+)
 
 type GoogleCreds struct {
 	ClientID     string `json:"client_id"`
@@ -50,7 +59,7 @@ func HasDriveScope(token string) bool {
 	if token == "" {
 		return false
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := NewGoogleClient(5 * time.Second)
 	req, err := http.NewRequest("GET", "https://www.googleapis.com/drive/v3/files?pageSize=1", nil)
 	if err != nil {
 		return false
@@ -143,9 +152,9 @@ func exchangeGoogle(creds GoogleCreds, form url.Values, keepRefresh string) (*Go
 	if creds.ClientSecret != "" {
 		form.Set("client_secret", creds.ClientSecret)
 	}
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).PostForm(googleTokenURL, form)
+	resp, err := NewGoogleClient(15*time.Second).PostForm(googleTokenURL, form)
 	if err != nil {
-		return nil, ErrOffline
+		return nil, ErrGoogleOffline
 	}
 	defer resp.Body.Close()
 	var out struct {
@@ -176,12 +185,14 @@ type Classroom struct {
 	Token GoogleToken
 	// OnToken persiste o token renovado.
 	OnToken func(GoogleToken)
+	// Reload devolve o token que está em disco: outro processo pode já ter renovado.
+	Reload func() GoogleToken
 
 	http *http.Client
 }
 
 func NewClassroom(creds GoogleCreds, tok GoogleToken) *Classroom {
-	return &Classroom{Creds: creds, Token: tok, http: &http.Client{Timeout: 20 * time.Second}}
+	return &Classroom{Creds: creds, Token: tok, http: NewGoogleClient(20 * time.Second)}
 }
 
 func (c *Classroom) AccessToken() (string, error) {
@@ -193,6 +204,16 @@ func (c *Classroom) accessToken() (string, error) {
 	defer c.mu.Unlock()
 	if c.Token.Valid() {
 		return c.Token.Access, nil
+	}
+	if c.Reload != nil {
+		disk := c.Reload()
+		if disk.Refresh != "" {
+			c.Token.Refresh = disk.Refresh
+		}
+		if disk.Valid() && disk.Access != c.Token.Access {
+			c.Token = disk
+			return disk.Access, nil
+		}
 	}
 	if c.Token.Refresh == "" {
 		return "", ErrClassroomAuth
@@ -208,48 +229,190 @@ func (c *Classroom) accessToken() (string, error) {
 	return t.Access, nil
 }
 
-func (c *Classroom) get(path string, out interface{}) error {
-	token, err := c.accessToken()
-	if err != nil {
-		return err
+// expire descarta um access token que o Google recusou, para a próxima chamada renovar.
+func (c *Classroom) expire(access string) {
+	c.mu.Lock()
+	if c.Token.Access == access {
+		c.Token.Expiry = time.Time{}
 	}
-	req, _ := http.NewRequest("GET", classroomURL+path, nil)
-	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return ErrOffline
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == 401 || resp.StatusCode == 403 {
-		return ErrClassroomAuth
-	}
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("classroom respondeu %d", resp.StatusCode)
-	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	c.mu.Unlock()
 }
+
+// get faz o GET com renovação em 401 e novas tentativas em falhas passageiras.
+// Só devolve ErrClassroomAuth quando a sessão realmente acabou.
+func (c *Classroom) get(path string, out interface{}) error {
+	var last error
+	renewed := false
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 600 * time.Millisecond)
+		}
+		token, err := c.accessToken()
+		if err != nil {
+			return err
+		}
+		req, _ := http.NewRequest("GET", classroomURL+path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := c.http.Do(req)
+		if err != nil {
+			last = ErrGoogleOffline
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		resp.Body.Close()
+
+		switch {
+		case resp.StatusCode == 200:
+			if readErr != nil {
+				last = ErrGoogleOffline
+				continue
+			}
+			return json.Unmarshal(body, out)
+		case resp.StatusCode == 401:
+			if renewed {
+				return ErrClassroomAuth
+			}
+			renewed = true
+			c.expire(token)
+			attempt--
+			continue
+		case resp.StatusCode == 403:
+			text := string(body)
+			switch {
+			case strings.Contains(text, "ateLimitExceeded") || strings.Contains(text, "RATE_LIMIT") || strings.Contains(text, "RESOURCE_EXHAUSTED"):
+				last = ErrClassroomBusy
+				continue
+			case strings.Contains(text, "SCOPE_INSUFFICIENT") || strings.Contains(text, "insufficientPermissions"):
+				return ErrClassroomAuth
+			}
+			return ErrClassroomDenied
+		case resp.StatusCode == 429 || resp.StatusCode >= 500:
+			last = ErrClassroomBusy
+			continue
+		default:
+			return fmt.Errorf("classroom respondeu %d", resp.StatusCode)
+		}
+	}
+	return last
+}
+
+// listAll segue nextPageToken (até maxPages) e junta a lista que vem em `key`.
+// O caminho precisa já ter "?" e pedir nextPageToken em fields.
+func listAll[T any](c *Classroom, path, key string, maxPages int) ([]T, error) {
+	var all []T
+	token := ""
+	for i := 0; i < maxPages; i++ {
+		p := path
+		if token != "" {
+			p += "&pageToken=" + url.QueryEscape(token)
+		}
+		var page map[string]json.RawMessage
+		if err := c.get(p, &page); err != nil {
+			return all, err
+		}
+		if raw, ok := page[key]; ok {
+			var items []T
+			if err := json.Unmarshal(raw, &items); err != nil {
+				return all, err
+			}
+			all = append(all, items...)
+		}
+		token = ""
+		if raw, ok := page["nextPageToken"]; ok {
+			_ = json.Unmarshal(raw, &token)
+		}
+		if token == "" {
+			break
+		}
+	}
+	if token != "" {
+		return nil, fmt.Errorf("consulta incompleta: ainda há páginas em %s", key)
+	}
+	return all, nil
+}
+
+// WorkKind é o tipo prático da atividade: decide o ícone e se a IA consegue resolver sozinha.
+type WorkKind string
+
+const (
+	KindCode     WorkKind = "code"     // programa, script, SQL, repositório
+	KindDoc      WorkKind = "doc"      // relatório, resumo, documento
+	KindSlides   WorkKind = "slides"   // apresentação ou seminário
+	KindQuiz     WorkKind = "quiz"     // formulário do Google anexado
+	KindQuestion WorkKind = "question" // pergunta de resposta curta
+	KindChoice   WorkKind = "choice"   // pergunta de múltipla escolha
+	KindTask     WorkKind = "task"     // tarefa sem pista do formato
+)
+
+// Auto diz se a atividade pode ser resolvida sem a pessoa: só o que vira arquivo numa pasta.
+// Formulário, pergunta e apresentação dependem de quem vai responder ou apresentar.
+func (k WorkKind) Auto() bool { return k == KindCode || k == KindDoc || k == KindTask }
+
+func (k WorkKind) Label() string {
+	switch k {
+	case KindCode:
+		return "Código"
+	case KindDoc:
+		return "Documento"
+	case KindSlides:
+		return "Apresentação"
+	case KindQuiz:
+		return "Formulário"
+	case KindQuestion:
+		return "Pergunta"
+	case KindChoice:
+		return "Múltipla escolha"
+	}
+	return "Tarefa"
+}
+
+// Estados de entrega, já simplificados a partir dos do Classroom.
+const (
+	StatePending  = "pending"   // NEW, CREATED, RECLAIMED_BY_STUDENT
+	StateTurnedIn = "turned_in" // TURNED_IN
+	StateReturned = "returned"  // RETURNED (com ou sem nota)
+)
 
 type TaskMaterial struct {
 	Title string `json:"title"`
 	URL   string `json:"url"`
+	Kind  string `json:"kind,omitempty"` // drive, link, youtube, form
 }
 
-// Task é uma atividade do Classroom ainda não entregue.
+// Task é uma atividade do Classroom com a situação da entrega.
 type Task struct {
 	ID          string         `json:"id"`
 	Title       string         `json:"title"`
 	Description string         `json:"description,omitempty"`
 	Course      string         `json:"course"`
+	CourseID    string         `json:"course_id,omitempty"`
 	Professor   string         `json:"professor,omitempty"`
 	Link        string         `json:"link"`
 	Due         time.Time      `json:"due"` // zero = sem prazo
 	Late        bool           `json:"late"`
 	Materials   []TaskMaterial `json:"materials,omitempty"`
+
+	Kind      WorkKind  `json:"kind,omitempty"`
+	Choices   []string  `json:"choices,omitempty"` // opções da múltipla escolha
+	State     string    `json:"state,omitempty"`
+	MaxPoints float64   `json:"max_points,omitempty"`
+	Grade     *float64  `json:"grade,omitempty"` // nota lançada pelo professor
+	Created   time.Time `json:"created,omitempty"`
+	Updated   time.Time `json:"updated,omitempty"`    // última edição do enunciado
+	Handled   time.Time `json:"handled_at,omitempty"` // última mudança na entrega
 }
 
 func (t Task) HasDue() bool { return !t.Due.IsZero() }
 
-type gCourse struct{ ID, Name string }
+// Pending diz se ainda falta entregar (tarefas antigas em cache não têm State).
+func (t Task) Pending() bool { return t.State == "" || t.State == StatePending }
+
+type Course struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Link  string `json:"alternateLink,omitempty"`
+	Owner string `json:"ownerId,omitempty"`
+}
 
 type gMaterial struct {
 	DriveFile *struct {
@@ -275,18 +438,24 @@ type gMaterial struct {
 }
 
 type gWork struct {
-	ID            string      `json:"id"`
-	Title         string      `json:"title"`
-	Description   string      `json:"description"`
-	AlternateLink string      `json:"alternateLink"`
-	CreationTime  string      `json:"creationTime"`
+	ID            string  `json:"id"`
+	Title         string  `json:"title"`
+	Description   string  `json:"description"`
+	AlternateLink string  `json:"alternateLink"`
+	CreationTime  string  `json:"creationTime"`
+	UpdateTime    string  `json:"updateTime"`
+	WorkType      string  `json:"workType"`
+	MaxPoints     float64 `json:"maxPoints"`
 	DueDate       *struct {
 		Year, Month, Day int
 	} `json:"dueDate"`
 	DueTime *struct {
 		Hours, Minutes int
 	} `json:"dueTime"`
-	Materials []gMaterial `json:"materials"`
+	Materials              []gMaterial `json:"materials"`
+	MultipleChoiceQuestion *struct {
+		Choices []string `json:"choices"`
+	} `json:"multipleChoiceQuestion"`
 }
 
 func (w gWork) due() time.Time {
@@ -301,132 +470,316 @@ func (w gWork) due() time.Time {
 	return time.Date(w.DueDate.Year, time.Month(w.DueDate.Month), w.DueDate.Day, h, m, 0, 0, time.UTC).Local()
 }
 
-func (w gWork) created() time.Time {
-	t, _ := time.Parse(time.RFC3339, w.CreationTime)
+func gTime(s string) time.Time {
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}
+	}
 	return t.Local()
+}
+
+func (w gWork) materials() []TaskMaterial {
+	var mats []TaskMaterial
+	for _, m := range w.Materials {
+		switch {
+		case m.DriveFile != nil:
+			mats = append(mats, TaskMaterial{Title: m.DriveFile.DriveFile.Title, URL: m.DriveFile.DriveFile.AlternateLink, Kind: "drive"})
+		case m.Link != nil:
+			mats = append(mats, TaskMaterial{Title: m.Link.Title, URL: m.Link.URL, Kind: "link"})
+		case m.YoutubeVideo != nil:
+			mats = append(mats, TaskMaterial{Title: m.YoutubeVideo.Title, URL: m.YoutubeVideo.AlternateLink, Kind: "youtube"})
+		case m.Form != nil:
+			mats = append(mats, TaskMaterial{Title: m.Form.Title, URL: m.Form.FormURL, Kind: "form"})
+		}
+	}
+	return mats
+}
+
+var unaccent = strings.NewReplacer(
+	"á", "a", "à", "a", "â", "a", "ã", "a", "é", "e", "ê", "e", "í", "i",
+	"ó", "o", "ô", "o", "õ", "o", "ú", "u", "ü", "u", "ç", "c",
+)
+
+var (
+	slidesWords = []string{"apresentacao", "slides", "slide", "seminario", "pitch"}
+	codeWords   = []string{"codigo", "implemente", "implementar", "implementacao", "programa", "script", "sql", "github",
+		"repositorio", "algoritmo", "funcao", "classe", "api", "django", "python", "java", "javascript", "html", "css",
+		"crud", "query", "consulta", "tabela", "tables", "table", "insert", "select", "create", "commit", "deploy"}
+	docWords = []string{"relatorio", "resumo", "redacao", "resenha", "pesquisa", "artigo", "texto", "dissertacao",
+		"fichamento", "documento", "pdf", "proposta", "diagrama", "modelo", "mapa"}
+)
+
+// ClassifyWork deduz o tipo prático a partir do tipo do Classroom, dos anexos e do enunciado.
+func ClassifyWork(workType, title, description string, mats []TaskMaterial) WorkKind {
+	switch workType {
+	case "SHORT_ANSWER_QUESTION":
+		return KindQuestion
+	case "MULTIPLE_CHOICE_QUESTION":
+		return KindChoice
+	}
+	for _, m := range mats {
+		if m.Kind == "form" || strings.Contains(m.URL, "docs.google.com/forms") || strings.Contains(m.URL, "forms.gle") {
+			return KindQuiz
+		}
+	}
+	// o título manda; o enunciado só desempata quando o título não diz nada
+	for _, text := range []string{title, description} {
+		words := map[string]bool{}
+		for _, w := range strings.FieldsFunc(unaccent.Replace(strings.ToLower(text)), func(r rune) bool {
+			return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+		}) {
+			words[w] = true
+		}
+		has := func(list []string) bool {
+			for _, w := range list {
+				if words[w] {
+					return true
+				}
+			}
+			return false
+		}
+		switch {
+		case has(slidesWords):
+			return KindSlides
+		case has(codeWords):
+			return KindCode
+		case has(docWords):
+			return KindDoc
+		}
+	}
+	return KindTask
+}
+
+// Courses lista as turmas ativas em que a pessoa é aluna.
+func (c *Classroom) Courses() ([]Course, error) {
+	return listAll[Course](c, "courses?courseStates=ACTIVE&studentId=me&pageSize=50&fields=courses(id,name,alternateLink,ownerId),nextPageToken", "courses", 4)
+}
+
+// Teacher devolve o nome do professor dono da turma (ou do primeiro listado, se o dono não aparece):
+// turmas costumam ter coordenadores e monitores cadastrados como professores também.
+func (c *Classroom) Teacher(course Course) (string, error) {
+	var out struct {
+		Teachers []struct {
+			UserID  string `json:"userId"`
+			Profile struct {
+				Name struct {
+					FullName string `json:"fullName"`
+				} `json:"name"`
+			} `json:"profile"`
+		} `json:"teachers"`
+	}
+	if err := c.get("courses/"+course.ID+"/teachers?pageSize=30&fields=teachers(userId,profile(name(fullName)))", &out); err != nil {
+		return "", err
+	}
+	if len(out.Teachers) == 0 {
+		return "", nil
+	}
+	for _, t := range out.Teachers {
+		if t.UserID == course.Owner && course.Owner != "" {
+			return t.Profile.Name.FullName, nil
+		}
+	}
+	return out.Teachers[0].Profile.Name.FullName, nil
+}
+
+// Probe devolve uma marca da atividade mexida por último na turma. É a consulta barata do
+// monitor: uma resposta de poucos bytes que só muda quando o professor cria ou edita algo.
+func (c *Classroom) Probe(courseID string) (string, error) {
+	var out struct {
+		CourseWork []struct {
+			ID         string `json:"id"`
+			UpdateTime string `json:"updateTime"`
+		} `json:"courseWork"`
+	}
+	if err := c.get("courses/"+courseID+"/courseWork?orderBy=updateTime%20desc&pageSize=1&fields=courseWork(id,updateTime)", &out); err != nil {
+		return "", err
+	}
+	if len(out.CourseWork) == 0 {
+		return "-", nil
+	}
+	return out.CourseWork[0].ID + "@" + out.CourseWork[0].UpdateTime, nil
+}
+
+// taskWindow é até quando uma atividade vencida (ou sem prazo) ainda interessa.
+const taskWindow = 60 * 24 * time.Hour
+
+// SyncCourse traz as atividades recentes da turma já com a situação da entrega e a nota.
+func (c *Classroom) SyncCourse(course Course) ([]Task, error) {
+	type gSub struct {
+		CourseWorkID  string   `json:"courseWorkId"`
+		State         string   `json:"state"`
+		AssignedGrade *float64 `json:"assignedGrade"`
+		UpdateTime    string   `json:"updateTime"`
+	}
+	var (
+		work   []gWork
+		subs   []gSub
+		e1, e2 error
+		wg     sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		work, e1 = listAll[gWork](c, "courses/"+course.ID+"/courseWork?orderBy=updateTime%20desc&pageSize=50"+
+			"&fields=courseWork(id,title,description,alternateLink,creationTime,updateTime,workType,maxPoints,dueDate,dueTime,materials,multipleChoiceQuestion),nextPageToken", "courseWork", 3)
+	}()
+	go func() {
+		defer wg.Done()
+		subs, e2 = listAll[gSub](c, "courses/"+course.ID+"/courseWork/-/studentSubmissions?userId=me&pageSize=100"+
+			"&fields=studentSubmissions(courseWorkId,state,assignedGrade,updateTime),nextPageToken", "studentSubmissions", 5)
+	}()
+	wg.Wait()
+	for _, e := range []error{e1, e2} {
+		if e != nil {
+			return nil, e
+		}
+	}
+
+	byWork := make(map[string]gSub, len(subs))
+	for _, s := range subs {
+		byWork[s.CourseWorkID] = s
+	}
+	now := time.Now()
+	cutoff := now.Add(-taskWindow)
+	var tasks []Task
+	for _, w := range work {
+		due, created := w.due(), gTime(w.CreationTime)
+		if !due.IsZero() && due.Before(cutoff) {
+			continue
+		}
+		if due.IsZero() && !created.IsZero() && created.Before(cutoff) {
+			continue
+		}
+		mats := w.materials()
+		t := Task{
+			ID:          w.ID,
+			Title:       w.Title,
+			Description: strings.TrimSpace(w.Description),
+			Course:      course.Name,
+			CourseID:    course.ID,
+			Link:        w.AlternateLink,
+			Due:         due,
+			Materials:   mats,
+			Kind:        ClassifyWork(w.WorkType, w.Title, w.Description, mats),
+			State:       StatePending,
+			MaxPoints:   w.MaxPoints,
+			Created:     created,
+			Updated:     gTime(w.UpdateTime),
+		}
+		if w.MultipleChoiceQuestion != nil {
+			t.Choices = w.MultipleChoiceQuestion.Choices
+		}
+		if s, ok := byWork[w.ID]; ok {
+			switch s.State {
+			case "TURNED_IN":
+				t.State = StateTurnedIn
+			case "RETURNED":
+				t.State = StateReturned
+			}
+			t.Grade = s.AssignedGrade
+			t.Handled = gTime(s.UpdateTime)
+		}
+		t.Late = t.Pending() && !due.IsZero() && due.Before(now)
+		tasks = append(tasks, t)
+	}
+	return tasks, nil
+}
+
+// TokenInfo pergunta ao Google os escopos e a validade de um access token.
+func TokenInfo(access string) (scopes []string, expires time.Duration, err error) {
+	resp, err := NewGoogleClient(10 * time.Second).Get("https://oauth2.googleapis.com/tokeninfo?access_token=" + url.QueryEscape(access))
+	if err != nil {
+		return nil, 0, ErrGoogleOffline
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Scope     string `json:"scope"`
+		ExpiresIn string `json:"expires_in"`
+		Error     string `json:"error_description"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode != 200 {
+		return nil, 0, fmt.Errorf("google recusou o token: %s", out.Error)
+	}
+	secs, _ := strconv.Atoi(out.ExpiresIn)
+	return strings.Fields(out.Scope), time.Duration(secs) * time.Second, nil
+}
+
+// SubmissionState consulta só a entrega de uma atividade: usado para confirmar que ela foi entregue.
+func (c *Classroom) SubmissionState(courseID, workID string) (state string, grade *float64, err error) {
+	var out struct {
+		StudentSubmissions []struct {
+			State         string   `json:"state"`
+			AssignedGrade *float64 `json:"assignedGrade"`
+		} `json:"studentSubmissions"`
+	}
+	if err := c.get("courses/"+courseID+"/courseWork/"+workID+"/studentSubmissions?userId=me&fields=studentSubmissions(state,assignedGrade)", &out); err != nil {
+		return "", nil, err
+	}
+	if len(out.StudentSubmissions) == 0 {
+		return StatePending, nil, nil
+	}
+	s := out.StudentSubmissions[0]
+	switch s.State {
+	case "TURNED_IN":
+		return StateTurnedIn, s.AssignedGrade, nil
+	case "RETURNED":
+		return StateReturned, s.AssignedGrade, nil
+	}
+	return StatePending, s.AssignedGrade, nil
+}
+
+// SortTasks ordena por prazo, deixando as sem prazo por último.
+func SortTasks(all []Task) {
+	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].Due.IsZero() != all[j].Due.IsZero() {
+			return !all[i].Due.IsZero()
+		}
+		return all[i].Due.Before(all[j].Due)
+	})
 }
 
 // FetchPendingTasks lista tarefas não entregues com prazo futuro, atrasadas há até 60 dias ou sem prazo.
 func (c *Classroom) FetchPendingTasks() ([]Task, error) {
-	var courses struct {
-		Courses []gCourse `json:"courses"`
-	}
-	if err := c.get("courses?courseStates=ACTIVE&studentId=me&pageSize=50", &courses); err != nil {
+	courses, err := c.Courses()
+	if err != nil {
 		return nil, err
 	}
-
 	var (
 		mu   sync.Mutex
 		wg   sync.WaitGroup
 		all  []Task
 		fail error
+		sem  = make(chan struct{}, 4)
 	)
-	now := time.Now()
-	cutoff := now.AddDate(0, 0, -60)
-	for _, course := range courses.Courses {
+	for _, course := range courses {
 		wg.Add(1)
-		go func(course gCourse) {
+		go func(course Course) {
 			defer wg.Done()
-			var work struct {
-				CourseWork []gWork `json:"courseWork"`
-			}
-			var subs struct {
-				StudentSubmissions []struct {
-					CourseWorkID string `json:"courseWorkId"`
-					State        string `json:"state"`
-				} `json:"studentSubmissions"`
-			}
-			var wg2 sync.WaitGroup
-			var e1, e2 error
-			wg2.Add(2)
-			go func() {
-				defer wg2.Done()
-				e1 = c.get("courses/"+course.ID+"/courseWork?orderBy=dueDate%20desc&pageSize=40", &work)
-			}()
-			go func() {
-				defer wg2.Done()
-				e2 = c.get("courses/"+course.ID+"/courseWork/-/studentSubmissions?pageSize=100", &subs)
-			}()
-			wg2.Wait()
-			for _, e := range []error{e1, e2} {
-				if errors.Is(e, ErrClassroomAuth) {
-					mu.Lock()
-					fail = e
-					mu.Unlock()
-					return
-				}
-			}
-			done := map[string]bool{}
-			for _, s := range subs.StudentSubmissions {
-				if s.State == "TURNED_IN" || s.State == "RETURNED" {
-					done[s.CourseWorkID] = true
-				}
-			}
-			var local []Task
-			for _, w := range work.CourseWork {
-				if done[w.ID] {
-					continue
-				}
-				due := w.due()
-				if !due.IsZero() && due.Before(cutoff) {
-					continue
-				}
-				if due.IsZero() && !w.created().IsZero() && w.created().Before(cutoff) {
-					continue
-				}
-				var mats []TaskMaterial
-				for _, m := range w.Materials {
-					if m.DriveFile != nil {
-						mats = append(mats, TaskMaterial{
-							Title: m.DriveFile.DriveFile.Title,
-							URL:   m.DriveFile.DriveFile.AlternateLink,
-						})
-					}
-					if m.Link != nil {
-						mats = append(mats, TaskMaterial{
-							Title: m.Link.Title,
-							URL:   m.Link.URL,
-						})
-					}
-					if m.YoutubeVideo != nil {
-						mats = append(mats, TaskMaterial{
-							Title: m.YoutubeVideo.Title,
-							URL:   m.YoutubeVideo.AlternateLink,
-						})
-					}
-					if m.Form != nil {
-						mats = append(mats, TaskMaterial{
-							Title: m.Form.Title,
-							URL:   m.Form.FormURL,
-						})
-					}
-				}
-				local = append(local, Task{
-					ID:          w.ID,
-					Title:       w.Title,
-					Description: strings.TrimSpace(w.Description),
-					Course:      course.Name,
-					Link:        w.AlternateLink,
-					Due:         due,
-					Late:        !due.IsZero() && due.Before(now),
-					Materials:   mats,
-				})
-			}
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			tasks, err := c.SyncCourse(course)
 			mu.Lock()
-			all = append(all, local...)
-			mu.Unlock()
+			defer mu.Unlock()
+			if err != nil {
+				// uma turma bloqueada ou instável não derruba as outras
+				if errors.Is(err, ErrClassroomAuth) {
+					fail = err
+				}
+				return
+			}
+			for _, t := range tasks {
+				if t.Pending() {
+					all = append(all, t)
+				}
+			}
 		}(course)
 	}
 	wg.Wait()
 	if fail != nil {
 		return nil, fail
 	}
-	sort.Slice(all, func(i, j int) bool {
-		if all[i].Due.IsZero() != all[j].Due.IsZero() {
-			return !all[i].Due.IsZero()
-		}
-		return all[i].Due.Before(all[j].Due)
-	})
+	SortTasks(all)
 	return all, nil
 }
 
